@@ -1,0 +1,1 @@
+D:\securex\target\debug\libvuap_protocol.rlib: D:\securex\crates\protocol\src\billing.rs D:\securex\crates\protocol\src\canonical.rs D:\securex\crates\protocol\src\crypto.rs D:\securex\crates\protocol\src\error.rs D:\securex\crates\protocol\src\lib.rs D:\securex\crates\protocol\src\receipt.rs D:\securex\crates\protocol\src\types.rs

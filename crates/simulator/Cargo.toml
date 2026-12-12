@@ -1,0 +1,13 @@
+[package]
+name = "vuap-simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+vuap-evidence-store = { path = "../evidence-store" }
+vuap-protocol = { path = "../protocol" }
+vuap-receipt-engine = { path = "../receipt-engine" }
+vuap-session-manager = { path = "../session-manager" }
+vuap-verifier = { path = "../verifier" }

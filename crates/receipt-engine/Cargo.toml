@@ -1,0 +1,9 @@
+[package]
+name = "vuap-receipt-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+vuap-protocol = { path = "../protocol" }

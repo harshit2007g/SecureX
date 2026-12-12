@@ -1,0 +1,392 @@
+use std::collections::{BTreeMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use vuap_evidence_store::{
+    AgentEvidenceSnapshot, GatewayEvidenceSnapshot, ProviderEvidenceSnapshot,
+};
+use vuap_protocol::{
+    verify_session_authorization, BillingCalculator, DeliveryStatus, ProtocolError, PublicKeyBytes,
+    RequestId, SessionId, UsageReceipt,
+};
+use vuap_receipt_engine::validate_receipt_chain;
+
+use crate::error::VerifierError;
+
+/// Specific discrepancy detected during independent 3-store evidence reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Discrepancy {
+    ProviderInflation {
+        sequence: u64,
+        request_id: RequestId,
+        metered_cost: u128,
+        claimed_cost: u128,
+    },
+    InvalidProviderClaimSignature {
+        sequence: u64,
+        request_id: RequestId,
+    },
+    MissingAgentAcknowledgement {
+        sequence: u64,
+        request_id: RequestId,
+        metered_cost: u128,
+    },
+    InvalidAgentAcknowledgement {
+        sequence: u64,
+        request_id: RequestId,
+    },
+    GatewayOmission {
+        sequence: u64,
+    },
+    GatewaySnapshotUnavailable,
+    ConflictingReceiptInStore {
+        store: String,
+        sequence: u64,
+    },
+    DuplicateRequestDetected {
+        request_id: RequestId,
+        sequence: u64,
+    },
+}
+
+/// Overall verification result for the receipt hash chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChainVerificationStatus {
+    Verified { total_receipts: usize },
+    Failed { reason: String },
+}
+
+/// Overall reconciliation outcome across Agent, Gateway, and Provider evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EvidenceReconciliationStatus {
+    Consistent,
+    ReconciledWithDiscrepancies { count: usize },
+    Failed { reason: String },
+}
+
+/// Full reconciliation report produced by the Independent Verifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconciliationReport {
+    pub session_id: SessionId,
+    pub authorized_budget: u128,
+    pub total_claimed_usage: u128,
+    pub verified_billable_usage: u128,
+    pub disputed_usage: u128,
+    pub rejected_inflated_usage: u128,
+    pub unused_balance: u128,
+    pub acknowledged_count: usize,
+    pub unacknowledged_count: usize,
+    pub inflated_claim_count: usize,
+    pub chain_status: ChainVerificationStatus,
+    pub reconciliation_status: EvidenceReconciliationStatus,
+    pub discrepancies: Vec<Discrepancy>,
+}
+
+/// Independent Verifier that reconciles evidence across Agent, Gateway, and Provider stores
+/// without trusting any single off-chain participant (Section 5.5).
+#[derive(Debug, Default)]
+pub struct IndependentVerifier;
+
+impl IndependentVerifier {
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Reconstructs the receipt chain and calculates verified billable, disputed,
+    /// rejected-inflated, and unused balances from independent snapshots.
+    pub fn reconcile_session(
+        &self,
+        agent: &AgentEvidenceSnapshot,
+        gateway: Option<&GatewayEvidenceSnapshot>,
+        provider: Option<&ProviderEvidenceSnapshot>,
+        provider_pubkey: &PublicKeyBytes,
+    ) -> Result<ReconciliationReport, VerifierError> {
+        verify_session_authorization(&agent.session_authorization)?;
+        agent.pricing_policy.validate()?;
+
+        let params = &agent.session_authorization.parameters;
+        let expected_policy_hash = agent.pricing_policy.commitment_hash();
+        if expected_policy_hash != params.pricing_policy_hash {
+            return Err(ProtocolError::PricingPolicyMismatch {
+                expected: params.pricing_policy_hash.to_hex(),
+                actual: expected_policy_hash.to_hex(),
+            }
+            .into());
+        }
+
+        if let Some(gw) = gateway {
+            if gw.session_id != params.session_id {
+                return Err(VerifierError::SessionMismatch);
+            }
+        }
+        if let Some(pv) = provider {
+            if pv.session_id != params.session_id {
+                return Err(VerifierError::SessionMismatch);
+            }
+        }
+
+        let mut discrepancies = Vec::new();
+        if gateway.is_none() {
+            discrepancies.push(Discrepancy::GatewaySnapshotUnavailable);
+        }
+
+        // Index records by sequence from all available stores
+        let mut agent_by_seq = BTreeMap::new();
+        for rec in &agent.records {
+            agent_by_seq.insert(rec.sequence, rec);
+        }
+
+        let mut gateway_by_seq = BTreeMap::new();
+        if let Some(gw) = gateway {
+            for rec in &gw.records {
+                gateway_by_seq.insert(rec.sequence, rec);
+            }
+        }
+
+        let mut provider_by_seq = BTreeMap::new();
+        if let Some(pv) = provider {
+            for rec in &pv.records {
+                provider_by_seq.insert(rec.sequence, rec);
+            }
+        }
+
+        let mut all_sequences: BTreeMap<u64, UsageReceipt> = BTreeMap::new();
+        let mut seq_keys: HashSet<u64> = HashSet::new();
+        seq_keys.extend(agent_by_seq.keys().copied());
+        seq_keys.extend(gateway_by_seq.keys().copied());
+        seq_keys.extend(provider_by_seq.keys().copied());
+
+        let mut sorted_seqs: Vec<u64> = seq_keys.into_iter().collect();
+        sorted_seqs.sort_unstable();
+
+        for seq in &sorted_seqs {
+            let mut chosen: Option<UsageReceipt> = None;
+
+            if let Some(p_rec) = provider_by_seq.get(seq) {
+                chosen = Some(p_rec.receipt.clone());
+            }
+            if let Some(a_rec) = agent_by_seq.get(seq) {
+                if let Some(a_receipt) = &a_rec.receipt {
+                    match &chosen {
+                        Some(existing) if existing.receipt_hash != a_receipt.receipt_hash => {
+                            discrepancies.push(Discrepancy::ConflictingReceiptInStore {
+                                store: "agent_vs_provider".to_string(),
+                                sequence: *seq,
+                            });
+                            // Prefer the receipt with a valid meter signature
+                            if existing.verify_meter_signature().is_err()
+                                && a_receipt.verify_meter_signature().is_ok()
+                            {
+                                chosen = Some(a_receipt.clone());
+                            }
+                        }
+                        None => chosen = Some(a_receipt.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(g_rec) = gateway_by_seq.get(seq) {
+                if let Some(g_receipt) = &g_rec.receipt {
+                    if let Some(existing) = &chosen {
+                        if existing.receipt_hash != g_receipt.receipt_hash {
+                            discrepancies.push(Discrepancy::ConflictingReceiptInStore {
+                                store: "gateway".to_string(),
+                                sequence: *seq,
+                            });
+                        }
+                    } else {
+                        chosen = Some(g_receipt.clone());
+                    }
+                }
+            } else if gateway.is_some() {
+                // Gateway is online/available but omitted a sequence held by Agent or Provider
+                discrepancies.push(Discrepancy::GatewayOmission { sequence: *seq });
+            }
+
+            if let Some(mut receipt) = chosen {
+                // Attach agent acknowledgement from Agent store if present there
+                if receipt.agent_acknowledgement.is_none() {
+                    if let Some(a_rec) = agent_by_seq.get(seq) {
+                        if let Some(ack) = &a_rec.acknowledgement {
+                            receipt.agent_acknowledgement = Some(ack.clone());
+                        }
+                    }
+                }
+                all_sequences.insert(*seq, receipt);
+            }
+        }
+
+        if all_sequences.is_empty() {
+            return Err(VerifierError::NoReceiptsAvailable);
+        }
+
+        let ordered_receipts: Vec<UsageReceipt> = all_sequences.into_values().collect();
+
+        // Validate hash-chain continuity, meter signatures, session binding, and pricing policy
+        let chain_status = match validate_receipt_chain(
+            params,
+            &agent.pricing_policy,
+            &ordered_receipts,
+            Some(provider_pubkey),
+        ) {
+            Ok(()) => ChainVerificationStatus::Verified {
+                total_receipts: ordered_receipts.len(),
+            },
+            Err(err) => {
+                return Ok(ReconciliationReport {
+                    session_id: params.session_id,
+                    authorized_budget: params.max_budget,
+                    total_claimed_usage: 0,
+                    verified_billable_usage: 0,
+                    disputed_usage: 0,
+                    rejected_inflated_usage: 0,
+                    unused_balance: params.max_budget,
+                    acknowledged_count: 0,
+                    unacknowledged_count: 0,
+                    inflated_claim_count: 0,
+                    chain_status: ChainVerificationStatus::Failed {
+                        reason: err.to_string(),
+                    },
+                    reconciliation_status: EvidenceReconciliationStatus::Failed {
+                        reason: err.to_string(),
+                    },
+                    discrepancies,
+                });
+            }
+        };
+
+        let mut total_claimed_usage: u128 = 0;
+        let mut verified_billable_usage: u128 = 0;
+        let mut disputed_usage: u128 = 0;
+        let mut rejected_inflated_usage: u128 = 0;
+        let mut acknowledged_count: usize = 0;
+        let mut unacknowledged_count: usize = 0;
+        let mut inflated_claim_count: usize = 0;
+
+        for receipt in &ordered_receipts {
+            let seq = receipt.body.sequence;
+            let metered_cost = receipt.body.usage.total_cost;
+
+            // Check provider billing claim against TEE Meter receipt
+            if let Some(p_rec) = provider_by_seq.get(&seq) {
+                let claim = &p_rec.billing_claim;
+                if claim.verify_signature(provider_pubkey).is_err() {
+                    discrepancies.push(Discrepancy::InvalidProviderClaimSignature {
+                        sequence: seq,
+                        request_id: receipt.body.request_id,
+                    });
+                }
+                total_claimed_usage = total_claimed_usage
+                    .checked_add(claim.claimed_total_cost)
+                    .ok_or(ProtocolError::ArithmeticOverflow)?;
+
+                if claim.claimed_total_cost > metered_cost {
+                    let excess = claim.claimed_total_cost - metered_cost;
+                    rejected_inflated_usage = rejected_inflated_usage
+                        .checked_add(excess)
+                        .ok_or(ProtocolError::ArithmeticOverflow)?;
+                    inflated_claim_count += 1;
+                    discrepancies.push(Discrepancy::ProviderInflation {
+                        sequence: seq,
+                        request_id: receipt.body.request_id,
+                        metered_cost,
+                        claimed_cost: claim.claimed_total_cost,
+                    });
+                }
+            } else {
+                total_claimed_usage = total_claimed_usage
+                    .checked_add(metered_cost)
+                    .ok_or(ProtocolError::ArithmeticOverflow)?;
+            }
+
+            // Check agent delivery acknowledgement
+            match &receipt.agent_acknowledgement {
+                Some(ack) => {
+                    if ack
+                        .verify(&params.agent, &receipt.body, &receipt.receipt_hash)
+                        .is_ok()
+                    {
+                        acknowledged_count += 1;
+                        let billable = BillingCalculator::calculate_billable_cost(
+                            &agent.pricing_policy,
+                            receipt.body.usage.quantity,
+                            receipt.body.execution_status,
+                            DeliveryStatus::Acknowledged,
+                        )?;
+                        verified_billable_usage = verified_billable_usage
+                            .checked_add(billable)
+                            .ok_or(ProtocolError::ArithmeticOverflow)?;
+                    } else {
+                        unacknowledged_count += 1;
+                        disputed_usage = disputed_usage
+                            .checked_add(metered_cost)
+                            .ok_or(ProtocolError::ArithmeticOverflow)?;
+                        discrepancies.push(Discrepancy::InvalidAgentAcknowledgement {
+                            sequence: seq,
+                            request_id: receipt.body.request_id,
+                        });
+                    }
+                }
+                None => {
+                    unacknowledged_count += 1;
+                    if agent.pricing_policy.bill_undelivered {
+                        let billable = BillingCalculator::calculate_billable_cost(
+                            &agent.pricing_policy,
+                            receipt.body.usage.quantity,
+                            receipt.body.execution_status,
+                            DeliveryStatus::Undelivered,
+                        )?;
+                        verified_billable_usage = verified_billable_usage
+                            .checked_add(billable)
+                            .ok_or(ProtocolError::ArithmeticOverflow)?;
+                    } else {
+                        // Metered execution without delivery acknowledgement: hold in disputed/frozen balance
+                        disputed_usage = disputed_usage
+                            .checked_add(metered_cost)
+                            .ok_or(ProtocolError::ArithmeticOverflow)?;
+                        discrepancies.push(Discrepancy::MissingAgentAcknowledgement {
+                            sequence: seq,
+                            request_id: receipt.body.request_id,
+                            metered_cost,
+                        });
+                    }
+                }
+            }
+        }
+
+        let locked_or_spent = verified_billable_usage
+            .checked_add(disputed_usage)
+            .ok_or(ProtocolError::ArithmeticOverflow)?;
+        if locked_or_spent > params.max_budget {
+            return Err(ProtocolError::BudgetExceeded {
+                budget: params.max_budget,
+                attempted: locked_or_spent,
+            }
+            .into());
+        }
+        let unused_balance = params.max_budget - locked_or_spent;
+
+        let reconciliation_status = if discrepancies.is_empty() {
+            EvidenceReconciliationStatus::Consistent
+        } else {
+            EvidenceReconciliationStatus::ReconciledWithDiscrepancies {
+                count: discrepancies.len(),
+            }
+        };
+
+        Ok(ReconciliationReport {
+            session_id: params.session_id,
+            authorized_budget: params.max_budget,
+            total_claimed_usage,
+            verified_billable_usage,
+            disputed_usage,
+            rejected_inflated_usage,
+            unused_balance,
+            acknowledged_count,
+            unacknowledged_count,
+            inflated_claim_count,
+            chain_status,
+            reconciliation_status,
+            discrepancies,
+        })
+    }
+}

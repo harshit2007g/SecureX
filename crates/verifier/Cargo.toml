@@ -1,0 +1,12 @@
+[package]
+name = "vuap-verifier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+vuap-evidence-store = { path = "../evidence-store" }
+vuap-protocol = { path = "../protocol" }
+vuap-receipt-engine = { path = "../receipt-engine" }
