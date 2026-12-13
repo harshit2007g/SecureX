@@ -95,6 +95,7 @@ fn make_signed_receipt(
         execution_status: vuap_protocol::ExecutionStatus::Completed,
         timestamp: 1_000_000 + seq,
         previous_receipt_hash: prev_hash,
+        stream_chunk: None,
     };
 
     let mut receipt = build_meter_signed_receipt(body, &actors.meter).unwrap();
@@ -209,5 +210,73 @@ fn p1_t08_missing_intermediate_receipt_detected() {
             expected: 2,
             actual: 3
         }
+    ));
+}
+
+
+#[test]
+fn streaming_chunk_receipts_validate_continuity_and_reject_gaps_or_post_final() {
+    use vuap_protocol::StreamChunkMetadata;
+    use vuap_receipt_engine::validate_stream_chunks;
+
+    let actors = setup_actors(88);
+    let stream_id = RequestId::derive(&actors.params.session_id, "stream-1");
+    let genesis = genesis_receipt_hash(&actors.params.session_id);
+
+    let make_chunk = |seq: u64, prev: Digest256, chunk_index: u32, is_final: bool| {
+        let req_id = RequestId::derive(&actors.params.session_id, &format!("stream-1-c{chunk_index}"));
+        let body = ReceiptBody {
+            protocol: PROTOCOL_NAME.into(),
+            version: PROTOCOL_VERSION.into(),
+            session_id: actors.params.session_id,
+            request_id: req_id,
+            sequence: seq,
+            provider_id: "provider-01".into(),
+            gateway_id: "gateway-01".into(),
+            request_hash: Digest256::sha256_tagged(b"REQ", b"stream"),
+            response_hash: Digest256::sha256_tagged(b"CHUNK", &[chunk_index as u8]),
+            meter: MeterMetadata {
+                measurement: actors.params.meter_measurement,
+                attestation_ref: Digest256::sha256_tagged(b"ATT", b"mock"),
+                meter_public_key: actors.meter.public_key(),
+            },
+            usage: UsageMetrics {
+                unit: "tokens".into(),
+                quantity: 50,
+                unit_price: 1_000,
+                unit_scale: 1,
+                total_cost: 50_000,
+            },
+            execution_status: vuap_protocol::ExecutionStatus::Completed,
+            timestamp: 1_000_000 + seq,
+            previous_receipt_hash: prev,
+            stream_chunk: Some(StreamChunkMetadata {
+                stream_id,
+                chunk_index,
+                is_final_chunk: is_final,
+            }),
+        };
+        build_meter_signed_receipt(body, &actors.meter).unwrap()
+    };
+
+    let c0 = make_chunk(1, genesis, 0, false);
+    let c1 = make_chunk(2, c0.receipt_hash, 1, false);
+    let c2 = make_chunk(3, c1.receipt_hash, 2, true);
+
+    validate_receipt_chain(&actors.params, &actors.policy, &[c0.clone(), c1.clone(), c2.clone()], None)
+        .unwrap();
+
+    // Gap in chunk index (0 -> 2) rejected
+    let c_gap = make_chunk(2, c0.receipt_hash, 2, true);
+    assert!(matches!(
+        validate_stream_chunks(&[c0.clone(), c_gap]),
+        Err(ReceiptError::InvalidStreamChunk { expected: 1, actual: 2, .. })
+    ));
+
+    // Chunk after final chunk rejected
+    let c3_after_final = make_chunk(4, c2.receipt_hash, 3, false);
+    assert!(matches!(
+        validate_stream_chunks(&[c0, c1, c2, c3_after_final]),
+        Err(ReceiptError::StreamAlreadyFinalized { .. })
     ));
 }

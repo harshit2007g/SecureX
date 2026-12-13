@@ -97,6 +97,7 @@ impl DevelopmentMockTeeMeter {
             execution_status,
             timestamp,
             previous_receipt_hash: prev_hash,
+            stream_chunk: None,
         };
 
         let receipt = build_meter_signed_receipt(body, &self.meter_key)?;

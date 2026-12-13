@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use vuap_protocol::{
     AgentAcknowledgement, DeliveryStatus, Digest256, ExecutionStatus, PricingPolicy,
-    ProviderBillingClaim, RequestId, SessionAuthorization, SessionId, UsageReceipt,
+    ProviderBillingClaim, ProviderPolicy, RequestId, SessionAuthorization, SessionId, UsageReceipt,
 };
 
 use crate::error::EvidenceError;
@@ -41,6 +41,10 @@ pub struct AgentEvidenceRecord {
 pub struct AgentEvidenceSnapshot {
     pub session_authorization: SessionAuthorization,
     pub pricing_policy: PricingPolicy,
+    #[serde(default)]
+    pub provider_policy: Option<ProviderPolicy>,
+    #[serde(default)]
+    pub extra_pricing_policies: BTreeMap<String, PricingPolicy>,
     pub records: Vec<AgentEvidenceRecord>,
 }
 
@@ -48,6 +52,8 @@ pub struct AgentEvidenceSnapshot {
 struct AgentSessionBucket {
     session_authorization: SessionAuthorization,
     pricing_policy: PricingPolicy,
+    provider_policy: Option<ProviderPolicy>,
+    extra_pricing_policies: BTreeMap<String, PricingPolicy>,
     records: BTreeMap<u64, AgentEvidenceRecord>,
     seen_requests: HashSet<RequestId>,
 }
@@ -74,10 +80,43 @@ impl AgentEvidenceStore {
             AgentSessionBucket {
                 session_authorization,
                 pricing_policy,
+                provider_policy: None,
+                extra_pricing_policies: BTreeMap::new(),
                 records: BTreeMap::new(),
                 seen_requests: HashSet::new(),
             },
         );
+    }
+
+    /// Registers a multi-provider session with per-provider pricing policies and caps.
+    pub fn register_multi_provider_session(
+        &mut self,
+        session_authorization: SessionAuthorization,
+        provider_policy: ProviderPolicy,
+        pricing_policies: Vec<PricingPolicy>,
+    ) -> Result<(), EvidenceError> {
+        let mut iter = pricing_policies.into_iter();
+        let first = iter.next().ok_or_else(|| {
+            EvidenceError::Serialization("at least one pricing policy required".into())
+        })?;
+        let mut extra = BTreeMap::new();
+        extra.insert(first.provider_id.clone(), first.clone());
+        for p in iter {
+            extra.insert(p.provider_id.clone(), p);
+        }
+        let session_id = session_authorization.parameters.session_id;
+        self.sessions.insert(
+            session_id,
+            AgentSessionBucket {
+                session_authorization,
+                pricing_policy: first,
+                provider_policy: Some(provider_policy),
+                extra_pricing_policies: extra,
+                records: BTreeMap::new(),
+                seen_requests: HashSet::new(),
+            },
+        );
+        Ok(())
     }
 
     pub fn record_evidence(
@@ -129,6 +168,8 @@ impl IndependentEvidenceStore for AgentEvidenceStore {
         Ok(AgentEvidenceSnapshot {
             session_authorization: bucket.session_authorization.clone(),
             pricing_policy: bucket.pricing_policy.clone(),
+            provider_policy: bucket.provider_policy.clone(),
+            extra_pricing_policies: bucket.extra_pricing_policies.clone(),
             records: bucket.records.values().cloned().collect(),
         })
     }

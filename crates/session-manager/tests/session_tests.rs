@@ -99,3 +99,99 @@ fn session_lifecycle_transitions_and_expiry_enforced() {
     mgr.transition_status(&session_id, SessionStatus::Closed)
         .unwrap();
 }
+
+
+#[test]
+fn multi_provider_session_enforces_per_provider_caps() {
+    use vuap_protocol::{PricingPolicySet, ProviderAllowance, ProviderPolicy, ProtocolError};
+
+    let agent = KeyPair::from_seed([11u8; 32]);
+    let gateway = KeyPair::from_seed([12u8; 32]);
+    let meter = KeyPair::from_seed([13u8; 32]);
+    let pk_a = KeyPair::from_seed([14u8; 32]).public_key();
+    let pk_b = KeyPair::from_seed([15u8; 32]).public_key();
+
+    let policy_a = PricingPolicy {
+        provider_id: "provider-a".into(),
+        unit_name: "tokens".into(),
+        currency_code: "USD".into(),
+        currency_decimals: 6,
+        unit_price: 1_000,
+        unit_scale: 1,
+        minimum_charge: 0,
+        error_charge: 0,
+        bill_partial_execution: true,
+        bill_undelivered: false,
+        rounding_mode: RoundingMode::Floor,
+    };
+    let mut policy_b = policy_a.clone();
+    policy_b.provider_id = "provider-b".into();
+    policy_b.unit_price = 2_000;
+
+    let policy_set = PricingPolicySet::new(vec![policy_a.clone(), policy_b.clone()]).unwrap();
+    let provider_policy = ProviderPolicy::new(vec![
+        ProviderAllowance {
+            provider_id: "provider-a".into(),
+            provider_pubkey: pk_a,
+            max_provider_budget: 2 * MICRO_UNITS_PER_UNIT, // $2.00 cap for A
+            pricing_policy_hash: policy_a.commitment_hash(),
+        },
+        ProviderAllowance {
+            provider_id: "provider-b".into(),
+            provider_pubkey: pk_b,
+            max_provider_budget: 4 * MICRO_UNITS_PER_UNIT, // $4.00 cap for B
+            pricing_policy_hash: policy_b.commitment_hash(),
+        },
+    ])
+    .unwrap();
+
+    let session_id = SessionId::derive(&agent.public_key(), &gateway.public_key(), 7, 5_000);
+    let auth = agent.authorize_session(SessionParameters {
+        session_id,
+        agent: agent.public_key(),
+        gateway: gateway.public_key(),
+        provider_policy_hash: provider_policy.commitment_hash(),
+        max_budget: 5 * MICRO_UNITS_PER_UNIT, // $5.00 global budget
+        expiry: 5_000,
+        pricing_policy_hash: policy_set.commitment_hash(),
+        meter_measurement: Digest256::sha256_tagged(b"M", b"tdx"),
+        meter_public_key: meter.public_key(),
+        settlement_interval: 60,
+        dispute_window: 300,
+        nonce: 7,
+    });
+
+    let mut mgr = SessionManager::new();
+    mgr.create_multi_provider_session(auth, provider_policy, vec![policy_a, policy_b], 1_000)
+        .unwrap();
+    mgr.activate_session(&session_id, 1_000).unwrap();
+
+    // Unauthorized provider rejected
+    let r_unauth = RequestId::derive(&session_id, "r-unauth");
+    assert!(matches!(
+        mgr.reserve_budget_for_provider(&session_id, r_unauth, "provider-c", 500_000, 1_001),
+        Err(SessionError::Protocol(ProtocolError::UnauthorizedProvider(_)))
+    ));
+
+    // Provider A reserves $1.50, then tries another $1.00 -> exceeds A's $2.00 cap even though global has $3.50 left
+    let r1 = RequestId::derive(&session_id, "r1");
+    let r2 = RequestId::derive(&session_id, "r2");
+    mgr.reserve_budget_for_provider(&session_id, r1, "provider-a", 1_500_000, 1_001)
+        .unwrap();
+    assert!(matches!(
+        mgr.reserve_budget_for_provider(&session_id, r2, "provider-a", 1_000_000, 1_002),
+        Err(SessionError::Protocol(ProtocolError::ProviderBudgetExceeded { .. }))
+    ));
+
+    // Provider B can still reserve $3.00 within its $4.00 cap and global $3.50 remaining
+    let r3 = RequestId::derive(&session_id, "r3");
+    mgr.reserve_budget_for_provider(&session_id, r3, "provider-b", 3_000_000, 1_003)
+        .unwrap();
+    assert_eq!(
+        mgr.get_session(&session_id)
+            .unwrap()
+            .provider_available_budget("provider-b")
+            .unwrap(),
+        500_000 // global available is $0.50 < B's $1.00 remaining cap
+    );
+}

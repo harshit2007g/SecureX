@@ -76,6 +76,7 @@ fn p1_t06_three_independent_evidence_stores_operate_and_survive_gateway_crash() 
         execution_status: ExecutionStatus::Completed,
         timestamp: 1_000_001,
         previous_receipt_hash: genesis_receipt_hash(&session_id),
+        stream_chunk: None,
     };
     let mut receipt: UsageReceipt = build_meter_signed_receipt(body, &meter).unwrap();
     sign_as_provider(&mut receipt, &provider).unwrap();
