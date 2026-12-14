@@ -47,6 +47,22 @@ impl CanonicalEncode for UsageMetrics {
     }
 }
 
+/// Chunk metadata for streamed responses (Section 13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamChunkMetadata {
+    pub stream_id: RequestId,
+    pub chunk_index: u32,
+    pub is_final_chunk: bool,
+}
+
+impl CanonicalEncode for StreamChunkMetadata {
+    fn encode_canonical(&self, buf: &mut Vec<u8>) {
+        self.stream_id.encode_canonical(buf);
+        self.chunk_index.encode_canonical(buf);
+        self.is_final_chunk.encode_canonical(buf);
+    }
+}
+
 /// Immutable core of a VUAP usage receipt.
 ///
 /// Every field affecting session binding, ordering, execution identity, meter identity,
@@ -68,6 +84,8 @@ pub struct ReceiptBody {
     pub execution_status: ExecutionStatus,
     pub timestamp: u64,
     pub previous_receipt_hash: Digest256,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_chunk: Option<StreamChunkMetadata>,
 }
 
 impl ReceiptBody {
@@ -104,6 +122,7 @@ impl CanonicalEncode for ReceiptBody {
         self.execution_status.encode_canonical(buf);
         self.timestamp.encode_canonical(buf);
         self.previous_receipt_hash.encode_canonical(buf);
+        self.stream_chunk.encode_canonical(buf);
     }
 }
 

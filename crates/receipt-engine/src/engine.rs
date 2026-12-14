@@ -3,9 +3,9 @@ use std::collections::{HashMap, HashSet};
 use vuap_protocol::{
     genesis_receipt_hash, receipt_signing_payload, AgentAcknowledgement,
     AgentAcknowledgementPayload, BillingCalculator, DeliveryStatus, Digest256, KeyPair,
-    PricingPolicy, PublicKeyBytes, ReceiptBody, ReceiptState, RequestId, SessionId,
-    SessionParameters, UsageReceipt, SIG_AGENT_ACK, SIG_GATEWAY_RECEIPT, SIG_METER_RECEIPT,
-    SIG_PROVIDER_RECEIPT,
+    PricingPolicy, ProviderPolicy, PublicKeyBytes, ReceiptBody, ReceiptState, RequestId,
+    SessionId, SessionParameters, UsageReceipt, SIG_AGENT_ACK, SIG_GATEWAY_RECEIPT,
+    SIG_METER_RECEIPT, SIG_PROVIDER_RECEIPT,
 };
 
 use crate::error::ReceiptError;
@@ -232,12 +232,43 @@ pub fn validate_receipt_chain(
     receipts: &[UsageReceipt],
     provider_pubkey: Option<&PublicKeyBytes>,
 ) -> Result<(), ReceiptError> {
+    let mut policies = HashMap::new();
+    policies.insert(policy.provider_id.clone(), policy.clone());
+    let mut pubkeys = HashMap::new();
+    if let Some(pk) = provider_pubkey {
+        pubkeys.insert(policy.provider_id.clone(), *pk);
+    }
+    validate_receipt_chain_multi(session_params, None, &policies, receipts, &pubkeys)
+}
+
+/// Validates a session's receipt chain across one or more authorized providers,
+/// checking provider policy authorization, per-provider pricing policies,
+/// hash chaining, signatures, and streaming chunk sequence continuity.
+pub fn validate_receipt_chain_multi(
+    session_params: &SessionParameters,
+    provider_policy: Option<&ProviderPolicy>,
+    pricing_policies: &HashMap<String, PricingPolicy>,
+    receipts: &[UsageReceipt],
+    provider_pubkeys: &HashMap<String, PublicKeyBytes>,
+) -> Result<(), ReceiptError> {
     let mut engine = ReceiptEngine::new();
     engine.init_session(session_params.session_id);
 
     for receipt in receipts {
+        if let Some(pp) = provider_policy {
+            if pp.get(&receipt.body.provider_id).is_none() {
+                return Err(vuap_protocol::ProtocolError::UnauthorizedProvider(
+                    receipt.body.provider_id.clone(),
+                )
+                .into());
+            }
+        }
+        let policy = pricing_policies.get(&receipt.body.provider_id).ok_or_else(|| {
+            vuap_protocol::ProtocolError::UnauthorizedProvider(receipt.body.provider_id.clone())
+        })?;
+
         engine.accept_receipt(session_params, policy, receipt)?;
-        if let Some(pk) = provider_pubkey {
+        if let Some(pk) = provider_pubkeys.get(&receipt.body.provider_id) {
             if receipt.provider_signature.is_some() {
                 receipt.verify_provider_signature(pk)?;
             }
@@ -247,6 +278,50 @@ pub fn validate_receipt_chain(
         }
         if receipt.agent_acknowledgement.is_some() {
             receipt.verify_agent_acknowledgement(&session_params.agent)?;
+        }
+    }
+    validate_stream_chunks(receipts)?;
+    Ok(())
+}
+
+/// Validates chunk-level continuity for streamed receipts (`stream_chunk: Some(...)`).
+pub fn validate_stream_chunks(receipts: &[UsageReceipt]) -> Result<(), ReceiptError> {
+    struct StreamState {
+        next_index: u32,
+        finalized: bool,
+        provider_id: String,
+    }
+    let mut streams: HashMap<RequestId, StreamState> = HashMap::new();
+
+    for receipt in receipts {
+        if let Some(chunk) = &receipt.body.stream_chunk {
+            let entry = streams.entry(chunk.stream_id).or_insert_with(|| StreamState {
+                next_index: 0,
+                finalized: false,
+                provider_id: receipt.body.provider_id.clone(),
+            });
+
+            if entry.provider_id != receipt.body.provider_id {
+                return Err(ReceiptError::StreamProviderMismatch {
+                    stream_id: chunk.stream_id.to_string(),
+                    expected: entry.provider_id.clone(),
+                    actual: receipt.body.provider_id.clone(),
+                });
+            }
+            if entry.finalized {
+                return Err(ReceiptError::StreamAlreadyFinalized {
+                    stream_id: chunk.stream_id.to_string(),
+                });
+            }
+            if chunk.chunk_index != entry.next_index {
+                return Err(ReceiptError::InvalidStreamChunk {
+                    stream_id: chunk.stream_id.to_string(),
+                    expected: entry.next_index,
+                    actual: chunk.chunk_index,
+                });
+            }
+            entry.next_index = entry.next_index.saturating_add(1);
+            entry.finalized = chunk.is_final_chunk;
         }
     }
     Ok(())

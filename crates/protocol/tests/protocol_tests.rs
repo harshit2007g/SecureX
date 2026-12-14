@@ -56,6 +56,7 @@ fn canonical_encoding_is_deterministic_and_sensitive_to_changes() {
         execution_status: ExecutionStatus::Completed,
         timestamp: 1_797_070_000,
         previous_receipt_hash: genesis_receipt_hash(&session_id),
+        stream_chunk: None,
     };
 
     let mut body2 = body1.clone();
@@ -193,6 +194,7 @@ fn role_signature_cannot_be_confused_across_domains() {
         execution_status: ExecutionStatus::Completed,
         timestamp: 1_797_070_001,
         previous_receipt_hash: genesis_receipt_hash(&session_id),
+        stream_chunk: None,
     };
 
     let mut receipt = UsageReceipt::new(body).unwrap();
@@ -219,4 +221,84 @@ fn role_signature_cannot_be_confused_across_domains() {
         signature: right_sig,
     });
     assert!(receipt.verify_agent_acknowledgement(&agent.public_key()).is_ok());
+}
+
+
+#[test]
+fn minimum_charge_error_charge_and_multi_provider_commitments() {
+    use vuap_protocol::{PricingPolicySet, ProviderAllowance, ProviderPolicy};
+
+    let mut policy_a = sample_policy();
+    policy_a.provider_id = "provider-a".into();
+    policy_a.minimum_charge = 50_000; // $0.05 minimum
+    policy_a.error_charge = 10_000; // $0.01 error charge
+
+    // 10 tokens * $0.001 = $0.01 < $0.05 minimum -> $0.05
+    let min_cost = BillingCalculator::calculate_billable_cost(
+        &policy_a,
+        10,
+        ExecutionStatus::Completed,
+        DeliveryStatus::Acknowledged,
+    )
+    .unwrap();
+    assert_eq!(min_cost, 50_000);
+
+    // Partial execution does not apply full completed minimum_charge
+    let partial_cost = BillingCalculator::calculate_billable_cost(
+        &policy_a,
+        10,
+        ExecutionStatus::Partial,
+        DeliveryStatus::Acknowledged,
+    )
+    .unwrap();
+    assert_eq!(partial_cost, 10_000);
+
+    // Error response uses error_charge
+    let err_cost = BillingCalculator::calculate_billable_cost(
+        &policy_a,
+        0,
+        ExecutionStatus::Error,
+        DeliveryStatus::Acknowledged,
+    )
+    .unwrap();
+    assert_eq!(err_cost, 10_000);
+
+    // Failed response always costs 0
+    let failed_cost = BillingCalculator::calculate_billable_cost(
+        &policy_a,
+        500,
+        ExecutionStatus::Failed,
+        DeliveryStatus::Undelivered,
+    )
+    .unwrap();
+    assert_eq!(failed_cost, 0);
+
+    // Multi-provider commitment is order-independent (sorted by provider_id)
+    let mut policy_b = sample_policy();
+    policy_b.provider_id = "provider-b".into();
+    policy_b.unit_price = 2_000;
+
+    let set1 = PricingPolicySet::new(vec![policy_b.clone(), policy_a.clone()]).unwrap();
+    let set2 = PricingPolicySet::new(vec![policy_a.clone(), policy_b.clone()]).unwrap();
+    assert_eq!(set1.commitment_hash(), set2.commitment_hash());
+
+    let pk_a = KeyPair::from_seed([21u8; 32]).public_key();
+    let pk_b = KeyPair::from_seed([22u8; 32]).public_key();
+    let pp1 = ProviderPolicy::new(vec![
+        ProviderAllowance {
+            provider_id: "provider-b".into(),
+            provider_pubkey: pk_b,
+            max_provider_budget: 3 * MICRO_UNITS_PER_UNIT,
+            pricing_policy_hash: policy_b.commitment_hash(),
+        },
+        ProviderAllowance {
+            provider_id: "provider-a".into(),
+            provider_pubkey: pk_a,
+            max_provider_budget: 4 * MICRO_UNITS_PER_UNIT,
+            pricing_policy_hash: policy_a.commitment_hash(),
+        },
+    ])
+    .unwrap();
+    let pp2 = ProviderPolicy::new(vec![pp1.providers[1].clone(), pp1.providers[0].clone()]).unwrap();
+    assert_eq!(pp1.commitment_hash(), pp2.commitment_hash());
 }

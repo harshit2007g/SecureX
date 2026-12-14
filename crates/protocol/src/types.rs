@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -423,6 +424,144 @@ impl CanonicalEncode for PricingPolicy {
         self.bill_partial_execution.encode_canonical(buf);
         self.bill_undelivered.encode_canonical(buf);
         self.rounding_mode.encode_canonical(buf);
+    }
+}
+
+/// Deterministic commitment bundle of one or more provider pricing policies (Section 7.1 & 20).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PricingPolicySet {
+    pub policies: Vec<PricingPolicy>,
+}
+
+impl PricingPolicySet {
+    /// Validates and canonicalizes the policy set sorted by `provider_id`.
+    pub fn new(mut policies: Vec<PricingPolicy>) -> Result<Self, ProtocolError> {
+        if policies.is_empty() {
+            return Err(ProtocolError::InvalidPricingPolicy(
+                "pricing policy set cannot be empty".into(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for p in &policies {
+            p.validate()?;
+            if !seen.insert(p.provider_id.clone()) {
+                return Err(ProtocolError::InvalidPricingPolicy(format!(
+                    "duplicate pricing policy for provider '{}'",
+                    p.provider_id
+                )));
+            }
+        }
+        policies.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
+        Ok(Self { policies })
+    }
+
+    /// Computes the deterministic SHA-256 commitment hash over all policies in the set.
+    pub fn commitment_hash(&self) -> Digest256 {
+        Digest256::sha256_tagged(b"VUAP:PRICING_POLICY_SET:v1", &self.to_canonical_bytes())
+    }
+
+    pub fn get(&self, provider_id: &str) -> Option<&PricingPolicy> {
+        self.policies.iter().find(|p| p.provider_id == provider_id)
+    }
+}
+
+impl CanonicalEncode for PricingPolicySet {
+    fn encode_canonical(&self, buf: &mut Vec<u8>) {
+        let len = u32::try_from(self.policies.len()).expect("policy count exceeds u32::MAX");
+        len.encode_canonical(buf);
+        for policy in &self.policies {
+            policy.encode_canonical(buf);
+        }
+    }
+}
+
+/// Per-provider allowance and separate spending cap inside a session (Section 7.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderAllowance {
+    pub provider_id: String,
+    pub provider_pubkey: PublicKeyBytes,
+    pub max_provider_budget: u128,
+    pub pricing_policy_hash: Digest256,
+}
+
+impl CanonicalEncode for ProviderAllowance {
+    fn encode_canonical(&self, buf: &mut Vec<u8>) {
+        self.provider_id.encode_canonical(buf);
+        self.provider_pubkey.encode_canonical(buf);
+        self.max_provider_budget.encode_canonical(buf);
+        self.pricing_policy_hash.encode_canonical(buf);
+    }
+}
+
+/// Session-level provider authorization policy supporting single or multiple providers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderPolicy {
+    pub providers: Vec<ProviderAllowance>,
+}
+
+impl ProviderPolicy {
+    /// Validates and sorts provider allowances deterministically by `provider_id`.
+    pub fn new(mut providers: Vec<ProviderAllowance>) -> Result<Self, ProtocolError> {
+        if providers.is_empty() {
+            return Err(ProtocolError::InvalidProviderPolicy(
+                "provider policy must authorize at least one provider".into(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for p in &providers {
+            if p.provider_id.is_empty() {
+                return Err(ProtocolError::InvalidProviderPolicy(
+                    "provider_id cannot be empty".into(),
+                ));
+            }
+            if p.max_provider_budget == 0 {
+                return Err(ProtocolError::InvalidProviderPolicy(format!(
+                    "max_provider_budget for '{}' must be > 0",
+                    p.provider_id
+                )));
+            }
+            if !seen.insert(p.provider_id.clone()) {
+                return Err(ProtocolError::InvalidProviderPolicy(format!(
+                    "duplicate provider '{}'",
+                    p.provider_id
+                )));
+            }
+        }
+        providers.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
+        Ok(Self { providers })
+    }
+
+    /// Convenience constructor for a single-provider policy.
+    pub fn single(
+        provider_id: impl Into<String>,
+        provider_pubkey: PublicKeyBytes,
+        max_provider_budget: u128,
+        pricing_policy_hash: Digest256,
+    ) -> Result<Self, ProtocolError> {
+        Self::new(vec![ProviderAllowance {
+            provider_id: provider_id.into(),
+            provider_pubkey,
+            max_provider_budget,
+            pricing_policy_hash,
+        }])
+    }
+
+    pub fn get(&self, provider_id: &str) -> Option<&ProviderAllowance> {
+        self.providers.iter().find(|p| p.provider_id == provider_id)
+    }
+
+    pub fn commitment_hash(&self) -> Digest256 {
+        Digest256::sha256_tagged(b"VUAP:PROVIDER_POLICY:v1", &self.to_canonical_bytes())
+    }
+}
+
+impl CanonicalEncode for ProviderPolicy {
+    fn encode_canonical(&self, buf: &mut Vec<u8>) {
+        let len = u32::try_from(self.providers.len()).expect("provider count exceeds u32::MAX");
+        len.encode_canonical(buf);
+        for p in &self.providers {
+            p.encode_canonical(buf);
+        }
     }
 }
 

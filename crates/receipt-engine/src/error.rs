@@ -40,4 +40,21 @@ pub enum ReceiptError {
 
     #[error("receipt sequence must start at 1, got 0")]
     InvalidZeroSequence,
+
+    #[error("invalid stream chunk index for stream {stream_id}: expected {expected}, got {actual}")]
+    InvalidStreamChunk {
+        stream_id: String,
+        expected: u32,
+        actual: u32,
+    },
+
+    #[error("received chunk after final chunk for stream {stream_id}")]
+    StreamAlreadyFinalized { stream_id: String },
+
+    #[error("provider mismatch inside stream {stream_id}: expected {expected}, got {actual}")]
+    StreamProviderMismatch {
+        stream_id: String,
+        expected: String,
+        actual: String,
+    },
 }

@@ -15,10 +15,11 @@ pub use crypto::{
 pub use error::ProtocolError;
 pub use receipt::{
     receipt_signing_payload, AgentAcknowledgement, AgentAcknowledgementPayload, MeterMetadata,
-    ProviderBillingClaim, ReceiptBody, UsageMetrics, UsageReceipt,
+    ProviderBillingClaim, ReceiptBody, StreamChunkMetadata, UsageMetrics, UsageReceipt,
 };
 pub use types::{
-    format_base_units, DeliveryStatus, Digest256, ExecutionStatus, PricingPolicy, PublicKeyBytes,
-    ReceiptState, RequestId, RoundingMode, SessionAuthorization, SessionId, SessionParameters,
-    SessionStatus, SignatureBytes, MICRO_UNITS_PER_UNIT, PROTOCOL_NAME, PROTOCOL_VERSION,
+    format_base_units, DeliveryStatus, Digest256, ExecutionStatus, PricingPolicy, PricingPolicySet,
+    ProviderAllowance, ProviderPolicy, PublicKeyBytes, ReceiptState, RequestId, RoundingMode,
+    SessionAuthorization, SessionId, SessionParameters, SessionStatus, SignatureBytes,
+    MICRO_UNITS_PER_UNIT, PROTOCOL_NAME, PROTOCOL_VERSION,
 };

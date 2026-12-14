@@ -20,4 +20,10 @@ pub enum EvidenceError {
 
     #[error("serialization error: {0}")]
     Serialization(String),
+
+    #[error("filesystem persistence error: {0}")]
+    Io(String),
+
+    #[error("database error: {0}")]
+    Database(String),
 }

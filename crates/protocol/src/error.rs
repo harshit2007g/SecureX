@@ -21,6 +21,19 @@ pub enum ProtocolError {
     #[error("invalid pricing policy: {0}")]
     InvalidPricingPolicy(String),
 
+    #[error("invalid provider policy: {0}")]
+    InvalidProviderPolicy(String),
+
+    #[error("provider '{0}' is not authorized for this session")]
+    UnauthorizedProvider(String),
+
+    #[error("provider '{provider_id}' budget exceeded: budget {budget}, attempted {attempted}")]
+    ProviderBudgetExceeded {
+        provider_id: String,
+        budget: u128,
+        attempted: u128,
+    },
+
     #[error("usage cost mismatch: expected {expected}, claimed {claimed}")]
     UsageCostMismatch { expected: u128, claimed: u128 },
 

@@ -1,14 +1,15 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use vuap_evidence_store::{
     AgentEvidenceSnapshot, GatewayEvidenceSnapshot, ProviderEvidenceSnapshot,
 };
 use vuap_protocol::{
-    verify_session_authorization, BillingCalculator, DeliveryStatus, ProtocolError, PublicKeyBytes,
-    RequestId, SessionId, UsageReceipt,
+    verify_session_authorization, BillingCalculator, DeliveryStatus, ExecutionStatus,
+    PricingPolicy, PricingPolicySet, ProtocolError, PublicKeyBytes, RequestId, SessionId,
+    UsageReceipt,
 };
-use vuap_receipt_engine::validate_receipt_chain;
+use vuap_receipt_engine::validate_receipt_chain_multi;
 
 use crate::error::VerifierError;
 
@@ -100,17 +101,77 @@ impl IndependentVerifier {
         provider: Option<&ProviderEvidenceSnapshot>,
         provider_pubkey: &PublicKeyBytes,
     ) -> Result<ReconciliationReport, VerifierError> {
-        verify_session_authorization(&agent.session_authorization)?;
-        agent.pricing_policy.validate()?;
+        let mut pubkeys = HashMap::new();
+        pubkeys.insert(agent.pricing_policy.provider_id.clone(), *provider_pubkey);
+        self.reconcile_multi_provider_session(agent, gateway, provider, &pubkeys)
+    }
 
+    /// Reconstructs and reconciles a single- or multi-provider session across all three
+    /// independent evidence stores, validating per-provider policies and spending caps.
+    pub fn reconcile_multi_provider_session(
+        &self,
+        agent: &AgentEvidenceSnapshot,
+        gateway: Option<&GatewayEvidenceSnapshot>,
+        provider: Option<&ProviderEvidenceSnapshot>,
+        provider_pubkeys: &HashMap<String, PublicKeyBytes>,
+    ) -> Result<ReconciliationReport, VerifierError> {
+        verify_session_authorization(&agent.session_authorization)?;
         let params = &agent.session_authorization.parameters;
-        let expected_policy_hash = agent.pricing_policy.commitment_hash();
-        if expected_policy_hash != params.pricing_policy_hash {
-            return Err(ProtocolError::PricingPolicyMismatch {
-                expected: params.pricing_policy_hash.to_hex(),
-                actual: expected_policy_hash.to_hex(),
+
+        let mut policy_map: HashMap<String, PricingPolicy> = HashMap::new();
+        if let Some(pp) = &agent.provider_policy {
+            let actual_pp_hash = pp.commitment_hash();
+            if actual_pp_hash != params.provider_policy_hash {
+                return Err(ProtocolError::FieldMismatch {
+                    field: "provider_policy_hash",
+                    expected: params.provider_policy_hash.to_hex(),
+                    actual: actual_pp_hash.to_hex(),
+                }
+                .into());
             }
-            .into());
+            let policies_vec: Vec<PricingPolicy> = if agent.extra_pricing_policies.is_empty() {
+                vec![agent.pricing_policy.clone()]
+            } else {
+                agent.extra_pricing_policies.values().cloned().collect()
+            };
+            let policy_set = PricingPolicySet::new(policies_vec)?;
+            let set_hash = policy_set.commitment_hash();
+            if set_hash != params.pricing_policy_hash {
+                return Err(ProtocolError::PricingPolicyMismatch {
+                    expected: params.pricing_policy_hash.to_hex(),
+                    actual: set_hash.to_hex(),
+                }
+                .into());
+            }
+            for p in policy_set.policies {
+                policy_map.insert(p.provider_id.clone(), p);
+            }
+            for allowance in &pp.providers {
+                let p = policy_map.get(&allowance.provider_id).ok_or_else(|| {
+                    ProtocolError::UnauthorizedProvider(allowance.provider_id.clone())
+                })?;
+                if p.commitment_hash() != allowance.pricing_policy_hash {
+                    return Err(ProtocolError::PricingPolicyMismatch {
+                        expected: allowance.pricing_policy_hash.to_hex(),
+                        actual: p.commitment_hash().to_hex(),
+                    }
+                    .into());
+                }
+            }
+        } else {
+            agent.pricing_policy.validate()?;
+            let expected_policy_hash = agent.pricing_policy.commitment_hash();
+            if expected_policy_hash != params.pricing_policy_hash {
+                return Err(ProtocolError::PricingPolicyMismatch {
+                    expected: params.pricing_policy_hash.to_hex(),
+                    actual: expected_policy_hash.to_hex(),
+                }
+                .into());
+            }
+            policy_map.insert(
+                agent.pricing_policy.provider_id.clone(),
+                agent.pricing_policy.clone(),
+            );
         }
 
         if let Some(gw) = gateway {
@@ -221,12 +282,13 @@ impl IndependentVerifier {
 
         let ordered_receipts: Vec<UsageReceipt> = all_sequences.into_values().collect();
 
-        // Validate hash-chain continuity, meter signatures, session binding, and pricing policy
-        let chain_status = match validate_receipt_chain(
+        // Validate hash-chain continuity, meter signatures, session binding, and pricing policies
+        let chain_status = match validate_receipt_chain_multi(
             params,
-            &agent.pricing_policy,
+            agent.provider_policy.as_ref(),
+            &policy_map,
             &ordered_receipts,
-            Some(provider_pubkey),
+            provider_pubkeys,
         ) {
             Ok(()) => ChainVerificationStatus::Verified {
                 total_receipts: ordered_receipts.len(),
@@ -262,18 +324,31 @@ impl IndependentVerifier {
         let mut unacknowledged_count: usize = 0;
         let mut inflated_claim_count: usize = 0;
 
+        let mut per_provider_locked: HashMap<String, u128> = HashMap::new();
+
         for receipt in &ordered_receipts {
             let seq = receipt.body.sequence;
+            let provider_id = &receipt.body.provider_id;
+            let policy = policy_map.get(provider_id).ok_or_else(|| {
+                ProtocolError::UnauthorizedProvider(provider_id.clone())
+            })?;
+            let provider_pk = agent
+                .provider_policy
+                .as_ref()
+                .and_then(|pp| pp.get(provider_id).map(|a| a.provider_pubkey))
+                .or_else(|| provider_pubkeys.get(provider_id).copied());
             let metered_cost = receipt.body.usage.total_cost;
 
             // Check provider billing claim against TEE Meter receipt
             if let Some(p_rec) = provider_by_seq.get(&seq) {
                 let claim = &p_rec.billing_claim;
-                if claim.verify_signature(provider_pubkey).is_err() {
-                    discrepancies.push(Discrepancy::InvalidProviderClaimSignature {
-                        sequence: seq,
-                        request_id: receipt.body.request_id,
-                    });
+                if let Some(pk) = &provider_pk {
+                    if claim.verify_signature(pk).is_err() {
+                        discrepancies.push(Discrepancy::InvalidProviderClaimSignature {
+                            sequence: seq,
+                            request_id: receipt.body.request_id,
+                        });
+                    }
                 }
                 total_claimed_usage = total_claimed_usage
                     .checked_add(claim.claimed_total_cost)
@@ -307,7 +382,7 @@ impl IndependentVerifier {
                     {
                         acknowledged_count += 1;
                         let billable = BillingCalculator::calculate_billable_cost(
-                            &agent.pricing_policy,
+                            policy,
                             receipt.body.usage.quantity,
                             receipt.body.execution_status,
                             DeliveryStatus::Acknowledged,
@@ -315,9 +390,17 @@ impl IndependentVerifier {
                         verified_billable_usage = verified_billable_usage
                             .checked_add(billable)
                             .ok_or(ProtocolError::ArithmeticOverflow)?;
+                        let p_entry = per_provider_locked.entry(provider_id.clone()).or_insert(0);
+                        *p_entry = p_entry
+                            .checked_add(billable)
+                            .ok_or(ProtocolError::ArithmeticOverflow)?;
                     } else {
                         unacknowledged_count += 1;
                         disputed_usage = disputed_usage
+                            .checked_add(metered_cost)
+                            .ok_or(ProtocolError::ArithmeticOverflow)?;
+                        let p_entry = per_provider_locked.entry(provider_id.clone()).or_insert(0);
+                        *p_entry = p_entry
                             .checked_add(metered_cost)
                             .ok_or(ProtocolError::ArithmeticOverflow)?;
                         discrepancies.push(Discrepancy::InvalidAgentAcknowledgement {
@@ -327,10 +410,15 @@ impl IndependentVerifier {
                     }
                 }
                 None => {
+                    // Failed executions with $0 metered cost require no delivery ack and incur no dispute
+                    if receipt.body.execution_status == ExecutionStatus::Failed && metered_cost == 0
+                    {
+                        continue;
+                    }
                     unacknowledged_count += 1;
-                    if agent.pricing_policy.bill_undelivered {
+                    if policy.bill_undelivered {
                         let billable = BillingCalculator::calculate_billable_cost(
-                            &agent.pricing_policy,
+                            policy,
                             receipt.body.usage.quantity,
                             receipt.body.execution_status,
                             DeliveryStatus::Undelivered,
@@ -338,9 +426,17 @@ impl IndependentVerifier {
                         verified_billable_usage = verified_billable_usage
                             .checked_add(billable)
                             .ok_or(ProtocolError::ArithmeticOverflow)?;
-                    } else {
+                        let p_entry = per_provider_locked.entry(provider_id.clone()).or_insert(0);
+                        *p_entry = p_entry
+                            .checked_add(billable)
+                            .ok_or(ProtocolError::ArithmeticOverflow)?;
+                    } else if metered_cost > 0 {
                         // Metered execution without delivery acknowledgement: hold in disputed/frozen balance
                         disputed_usage = disputed_usage
+                            .checked_add(metered_cost)
+                            .ok_or(ProtocolError::ArithmeticOverflow)?;
+                        let p_entry = per_provider_locked.entry(provider_id.clone()).or_insert(0);
+                        *p_entry = p_entry
                             .checked_add(metered_cost)
                             .ok_or(ProtocolError::ArithmeticOverflow)?;
                         discrepancies.push(Discrepancy::MissingAgentAcknowledgement {
@@ -349,6 +445,23 @@ impl IndependentVerifier {
                             metered_cost,
                         });
                     }
+                }
+            }
+        }
+
+        // Enforce per-provider caps when ProviderPolicy is present
+        if let Some(pp) = &agent.provider_policy {
+            for (provider_id, locked) in &per_provider_locked {
+                let allowance = pp.get(provider_id).ok_or_else(|| {
+                    ProtocolError::UnauthorizedProvider(provider_id.clone())
+                })?;
+                if *locked > allowance.max_provider_budget {
+                    return Err(ProtocolError::ProviderBudgetExceeded {
+                        provider_id: provider_id.clone(),
+                        budget: allowance.max_provider_budget,
+                        attempted: *locked,
+                    }
+                    .into());
                 }
             }
         }
