@@ -2,8 +2,20 @@
 /target/
 **/*.rs.bk
 
-# Local persistent evidence / database test artifacts
-*.jsonl
-*.sqlite
-*.db
+# Local environment and secrets
 .env
+.env.*
+!.env.example
+
+# Local databases and runtime evidence
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.jsonl
+
+# Editor and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
