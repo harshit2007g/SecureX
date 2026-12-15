@@ -74,7 +74,8 @@ fn atomic_reservation_prevents_parallel_overspending() {
         .count();
     assert_eq!(successes, 1);
 
-    let remaining = concurrent.with_lock(|m| m.get_session(&session_id).unwrap().available_budget());
+    let remaining =
+        concurrent.with_lock(|m| m.get_session(&session_id).unwrap().available_budget());
     assert_eq!(remaining, 2 * MICRO_UNITS_PER_UNIT);
 }
 
@@ -100,10 +101,9 @@ fn session_lifecycle_transitions_and_expiry_enforced() {
         .unwrap();
 }
 
-
 #[test]
 fn multi_provider_session_enforces_per_provider_caps() {
-    use vuap_protocol::{PricingPolicySet, ProviderAllowance, ProviderPolicy, ProtocolError};
+    use vuap_protocol::{PricingPolicySet, ProtocolError, ProviderAllowance, ProviderPolicy};
 
     let agent = KeyPair::from_seed([11u8; 32]);
     let gateway = KeyPair::from_seed([12u8; 32]);
@@ -170,7 +170,9 @@ fn multi_provider_session_enforces_per_provider_caps() {
     let r_unauth = RequestId::derive(&session_id, "r-unauth");
     assert!(matches!(
         mgr.reserve_budget_for_provider(&session_id, r_unauth, "provider-c", 500_000, 1_001),
-        Err(SessionError::Protocol(ProtocolError::UnauthorizedProvider(_)))
+        Err(SessionError::Protocol(ProtocolError::UnauthorizedProvider(
+            _
+        )))
     ));
 
     // Provider A reserves $1.50, then tries another $1.00 -> exceeds A's $2.00 cap even though global has $3.50 left
@@ -180,7 +182,9 @@ fn multi_provider_session_enforces_per_provider_caps() {
         .unwrap();
     assert!(matches!(
         mgr.reserve_budget_for_provider(&session_id, r2, "provider-a", 1_000_000, 1_002),
-        Err(SessionError::Protocol(ProtocolError::ProviderBudgetExceeded { .. }))
+        Err(SessionError::Protocol(
+            ProtocolError::ProviderBudgetExceeded { .. }
+        ))
     ));
 
     // Provider B can still reserve $3.00 within its $4.00 cap and global $3.50 remaining
@@ -194,4 +198,89 @@ fn multi_provider_session_enforces_per_provider_caps() {
             .unwrap(),
         500_000 // global available is $0.50 < B's $1.00 remaining cap
     );
+}
+
+#[test]
+fn reconciliation_at_reserved_amount_succeeds_and_clears_exposure() {
+    let (mut mgr, session_id) = setup_session();
+    let request_id = RequestId::derive(&session_id, "reconcile-exact");
+    let reserved = 2 * MICRO_UNITS_PER_UNIT;
+
+    mgr.reserve_budget(&session_id, request_id, reserved, 1_010)
+        .unwrap();
+    mgr.reconcile_reservation(&session_id, &request_id, reserved)
+        .unwrap();
+
+    let record = mgr.get_session(&session_id).unwrap();
+    assert!(!record.active_reservations.contains_key(&request_id));
+    assert_eq!(record.reserved_amount, 0);
+    assert_eq!(record.settled_amount, reserved);
+    assert_eq!(record.provider_reserved.get("provider-01"), Some(&0));
+    assert_eq!(record.provider_settled.get("provider-01"), Some(&reserved));
+}
+
+#[test]
+fn reconciliation_below_reserved_amount_releases_unused_exposure() {
+    let (mut mgr, session_id) = setup_session();
+    let request_id = RequestId::derive(&session_id, "reconcile-below");
+    let reserved = 2 * MICRO_UNITS_PER_UNIT;
+    let actual = 1_250_000;
+
+    mgr.reserve_budget(&session_id, request_id, reserved, 1_010)
+        .unwrap();
+    mgr.reconcile_reservation(&session_id, &request_id, actual)
+        .unwrap();
+
+    let record = mgr.get_session(&session_id).unwrap();
+    assert!(!record.active_reservations.contains_key(&request_id));
+    assert_eq!(record.reserved_amount, 0);
+    assert_eq!(record.settled_amount, actual);
+    assert_eq!(record.provider_reserved.get("provider-01"), Some(&0));
+    assert_eq!(record.provider_settled.get("provider-01"), Some(&actual));
+    assert_eq!(record.available_budget(), 5 * MICRO_UNITS_PER_UNIT - actual);
+}
+
+#[test]
+fn reconciliation_above_reserved_amount_is_atomic_and_retryable() {
+    let (mut mgr, session_id) = setup_session();
+    let request_id = RequestId::derive(&session_id, "reconcile-above");
+    let reserved = 2 * MICRO_UNITS_PER_UNIT;
+
+    mgr.reserve_budget(&session_id, request_id, reserved, 1_010)
+        .unwrap();
+
+    let err = mgr
+        .reconcile_reservation(&session_id, &request_id, reserved + 1)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        SessionError::SettlementExceedsReservation { .. }
+    ));
+
+    let record = mgr.get_session(&session_id).unwrap();
+    assert!(record.active_reservations.contains_key(&request_id));
+    assert_eq!(record.reserved_amount, reserved);
+    assert_eq!(record.settled_amount, 0);
+    assert_eq!(record.provider_reserved.get("provider-01"), Some(&reserved));
+    assert_eq!(
+        record
+            .provider_settled
+            .get("provider-01")
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+
+    let valid_cost = 1_500_000;
+    mgr.reconcile_reservation(&session_id, &request_id, valid_cost)
+        .unwrap();
+    let record = mgr.get_session(&session_id).unwrap();
+    assert!(!record.active_reservations.contains_key(&request_id));
+    assert_eq!(record.reserved_amount, 0);
+    assert_eq!(record.settled_amount, valid_cost);
+
+    assert!(matches!(
+        mgr.reconcile_reservation(&session_id, &request_id, valid_cost),
+        Err(SessionError::ReservationNotFound(_))
+    ));
 }

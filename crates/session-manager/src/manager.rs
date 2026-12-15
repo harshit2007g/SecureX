@@ -50,7 +50,11 @@ impl SessionRecord {
                 .get(provider_id)
                 .ok_or_else(|| ProtocolError::UnauthorizedProvider(provider_id.to_string()))?;
             let p_settled = self.provider_settled.get(provider_id).copied().unwrap_or(0);
-            let p_reserved = self.provider_reserved.get(provider_id).copied().unwrap_or(0);
+            let p_reserved = self
+                .provider_reserved
+                .get(provider_id)
+                .copied()
+                .unwrap_or(0);
             let p_avail = allowance
                 .max_provider_budget
                 .saturating_sub(p_settled)
@@ -189,9 +193,9 @@ impl SessionManager {
 
         // Verify each authorized provider has a matching pricing policy commitment
         for allowance in &provider_policy.providers {
-            let p_policy = policy_set
-                .get(&allowance.provider_id)
-                .ok_or_else(|| ProtocolError::UnauthorizedProvider(allowance.provider_id.clone()))?;
+            let p_policy = policy_set.get(&allowance.provider_id).ok_or_else(|| {
+                ProtocolError::UnauthorizedProvider(allowance.provider_id.clone())
+            })?;
             let p_hash = p_policy.commitment_hash();
             if p_hash != allowance.pricing_policy_hash {
                 return Err(ProtocolError::PricingPolicyMismatch {
@@ -242,7 +246,11 @@ impl SessionManager {
     }
 
     /// Transitions a session from `Created` to `Active`.
-    pub fn activate_session(&mut self, session_id: &SessionId, now: u64) -> Result<(), SessionError> {
+    pub fn activate_session(
+        &mut self,
+        session_id: &SessionId,
+        now: u64,
+    ) -> Result<(), SessionError> {
         let session = self
             .sessions
             .get_mut(session_id)
@@ -288,7 +296,13 @@ impl SessionManager {
             .pricing_policy
             .provider_id
             .clone();
-        self.reserve_budget_for_provider(session_id, request_id, &default_provider, max_exposure, now)
+        self.reserve_budget_for_provider(
+            session_id,
+            request_id,
+            &default_provider,
+            max_exposure,
+            now,
+        )
     }
 
     /// Atomically reserves `max_exposure` for a specific `provider_id`, enforcing both the
@@ -323,8 +337,16 @@ impl SessionManager {
             let allowance = pp
                 .get(provider_id)
                 .ok_or_else(|| ProtocolError::UnauthorizedProvider(provider_id.to_string()))?;
-            let p_settled = session.provider_settled.get(provider_id).copied().unwrap_or(0);
-            let p_reserved = session.provider_reserved.get(provider_id).copied().unwrap_or(0);
+            let p_settled = session
+                .provider_settled
+                .get(provider_id)
+                .copied()
+                .unwrap_or(0);
+            let p_reserved = session
+                .provider_reserved
+                .get(provider_id)
+                .copied()
+                .unwrap_or(0);
             let p_available = allowance
                 .max_provider_budget
                 .saturating_sub(p_settled)
@@ -386,64 +408,81 @@ impl SessionManager {
 
         let reservation = session
             .active_reservations
-            .remove(request_id)
+            .get(request_id)
             .ok_or_else(|| SessionError::ReservationNotFound(request_id.to_string()))?;
+        let reservation = reservation.clone();
 
-        session.reserved_amount = session
+        if actual_cost > reservation.amount {
+            return Err(SessionError::SettlementExceedsReservation {
+                request_id: request_id.to_string(),
+                reserved: reservation.amount,
+                attempted: actual_cost,
+            });
+        }
+
+        let provider_id = reservation.provider_id.clone();
+
+        let new_reserved_amount = session
             .reserved_amount
             .checked_sub(reservation.amount)
             .ok_or(ProtocolError::ArithmeticOverflow)?;
+        let new_provider_reserved = session
+            .provider_reserved
+            .get(&provider_id)
+            .copied()
+            .unwrap_or(0)
+            .checked_sub(reservation.amount)
+            .ok_or(ProtocolError::ArithmeticOverflow)?;
 
-        if let Some(p_res) = session.provider_reserved.get_mut(&reservation.provider_id) {
-            *p_res = p_res
-                .checked_sub(reservation.amount)
-                .ok_or(ProtocolError::ArithmeticOverflow)?;
-        }
-
-        let new_settled = session
+        let new_settled_amount = session
             .settled_amount
             .checked_add(actual_cost)
             .ok_or(ProtocolError::ArithmeticOverflow)?;
         let max_budget = session.authorization.parameters.max_budget;
-        if new_settled > max_budget {
+        if new_settled_amount > max_budget {
             return Err(ProtocolError::BudgetExceeded {
                 budget: max_budget,
-                attempted: new_settled,
+                attempted: new_settled_amount,
             }
             .into());
         }
 
-        if let Some(pp) = &session.provider_policy {
-            let allowance = pp.get(&reservation.provider_id).ok_or_else(|| {
-                ProtocolError::UnauthorizedProvider(reservation.provider_id.clone())
-            })?;
-            let p_settled = session
-                .provider_settled
-                .entry(reservation.provider_id.clone())
-                .or_insert(0);
-            let new_p_settled = p_settled
-                .checked_add(actual_cost)
-                .ok_or(ProtocolError::ArithmeticOverflow)?;
-            if new_p_settled > allowance.max_provider_budget {
+        let provider_cap = match &session.provider_policy {
+            Some(pp) => Some(
+                pp.get(&provider_id)
+                    .ok_or_else(|| ProtocolError::UnauthorizedProvider(provider_id.clone()))?
+                    .max_provider_budget,
+            ),
+            None => None,
+        };
+        let current_provider_settled = session
+            .provider_settled
+            .get(&provider_id)
+            .copied()
+            .unwrap_or(0);
+        let new_provider_settled = current_provider_settled
+            .checked_add(actual_cost)
+            .ok_or(ProtocolError::ArithmeticOverflow)?;
+        if let Some(provider_cap) = provider_cap {
+            if new_provider_settled > provider_cap {
                 return Err(ProtocolError::ProviderBudgetExceeded {
-                    provider_id: reservation.provider_id,
-                    budget: allowance.max_provider_budget,
-                    attempted: new_p_settled,
+                    provider_id,
+                    budget: provider_cap,
+                    attempted: new_provider_settled,
                 }
                 .into());
             }
-            *p_settled = new_p_settled;
-        } else {
-            let p_settled = session
-                .provider_settled
-                .entry(reservation.provider_id)
-                .or_insert(0);
-            *p_settled = p_settled
-                .checked_add(actual_cost)
-                .ok_or(ProtocolError::ArithmeticOverflow)?;
         }
 
-        session.settled_amount = new_settled;
+        session.active_reservations.remove(request_id);
+        session.reserved_amount = new_reserved_amount;
+        session
+            .provider_reserved
+            .insert(provider_id.clone(), new_provider_reserved);
+        session
+            .provider_settled
+            .insert(provider_id, new_provider_settled);
+        session.settled_amount = new_settled_amount;
         Ok(())
     }
 
@@ -491,5 +530,136 @@ fn validate_transition(from: SessionStatus, to: SessionStatus) -> Result<(), Ses
         Ok(())
     } else {
         Err(SessionError::InvalidStateTransition { from, to })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActiveReservation, SessionError, SessionManager};
+    use vuap_protocol::{
+        Digest256, KeyPair, PricingPolicy, PricingPolicySet, ProtocolError, ProviderAllowance,
+        ProviderPolicy, RequestId, RoundingMode, SessionId, SessionParameters,
+        MICRO_UNITS_PER_UNIT,
+    };
+
+    fn setup_multi_provider_session() -> (SessionManager, SessionId) {
+        let agent = KeyPair::from_seed([21u8; 32]);
+        let gateway = KeyPair::from_seed([22u8; 32]);
+        let meter = KeyPair::from_seed([23u8; 32]);
+        let pk_a = KeyPair::from_seed([24u8; 32]).public_key();
+
+        let policy_a = PricingPolicy {
+            provider_id: "provider-a".into(),
+            unit_name: "tokens".into(),
+            currency_code: "USD".into(),
+            currency_decimals: 6,
+            unit_price: 1_000,
+            unit_scale: 1,
+            minimum_charge: 0,
+            error_charge: 0,
+            bill_partial_execution: true,
+            bill_undelivered: false,
+            rounding_mode: RoundingMode::Floor,
+        };
+        let policy_set = PricingPolicySet::new(vec![policy_a.clone()]).unwrap();
+        let provider_policy = ProviderPolicy::new(vec![ProviderAllowance {
+            provider_id: "provider-a".into(),
+            provider_pubkey: pk_a,
+            max_provider_budget: 2 * MICRO_UNITS_PER_UNIT,
+            pricing_policy_hash: policy_a.commitment_hash(),
+        }])
+        .unwrap();
+
+        let session_id = SessionId::derive(&agent.public_key(), &gateway.public_key(), 21, 5_000);
+        let auth = agent.authorize_session(SessionParameters {
+            session_id,
+            agent: agent.public_key(),
+            gateway: gateway.public_key(),
+            provider_policy_hash: provider_policy.commitment_hash(),
+            max_budget: 5 * MICRO_UNITS_PER_UNIT,
+            expiry: 5_000,
+            pricing_policy_hash: policy_set.commitment_hash(),
+            meter_measurement: Digest256::sha256_tagged(b"M", b"tdx"),
+            meter_public_key: meter.public_key(),
+            settlement_interval: 60,
+            dispute_window: 300,
+            nonce: 21,
+        });
+
+        let mut mgr = SessionManager::new();
+        mgr.create_multi_provider_session(auth, provider_policy, vec![policy_a], 1_000)
+            .unwrap();
+        mgr.activate_session(&session_id, 1_000).unwrap();
+        (mgr, session_id)
+    }
+
+    #[test]
+    fn failed_provider_cap_check_does_not_mutate_balances() {
+        let (mut mgr, session_id) = setup_multi_provider_session();
+        let request_id = RequestId::derive(&session_id, "provider-cap-failure");
+        let cap = 2 * MICRO_UNITS_PER_UNIT;
+        let reserved = 500_000;
+
+        {
+            let record = mgr.sessions.get_mut(&session_id).unwrap();
+            record.settled_amount = cap;
+            record.reserved_amount = reserved;
+            record
+                .provider_settled
+                .insert("provider-a".to_string(), cap);
+            record
+                .provider_reserved
+                .insert("provider-a".to_string(), reserved);
+            record.active_reservations.insert(
+                request_id,
+                ActiveReservation {
+                    provider_id: "provider-a".to_string(),
+                    amount: reserved,
+                },
+            );
+        }
+
+        let before = {
+            let record = mgr.sessions.get(&session_id).unwrap();
+            (
+                record.authorization.clone(),
+                record.pricing_policy.clone(),
+                record.pricing_policies.clone(),
+                record.provider_policy.clone(),
+                record.status,
+                record.reserved_amount,
+                record.settled_amount,
+                record.provider_reserved.clone(),
+                record.provider_settled.clone(),
+                record.active_reservations.clone(),
+                record.created_at,
+            )
+        };
+
+        let err = mgr
+            .reconcile_reservation(&session_id, &request_id, reserved)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SessionError::Protocol(ProtocolError::ProviderBudgetExceeded { .. })
+        ));
+
+        let after = {
+            let record = mgr.sessions.get(&session_id).unwrap();
+            (
+                record.authorization.clone(),
+                record.pricing_policy.clone(),
+                record.pricing_policies.clone(),
+                record.provider_policy.clone(),
+                record.status,
+                record.reserved_amount,
+                record.settled_amount,
+                record.provider_reserved.clone(),
+                record.provider_settled.clone(),
+                record.active_reservations.clone(),
+                record.created_at,
+            )
+        };
+        assert_eq!(after, before);
     }
 }

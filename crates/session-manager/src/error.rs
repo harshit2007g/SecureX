@@ -37,6 +37,15 @@ pub enum SessionError {
     #[error("reservation not found for request_id {0}")]
     ReservationNotFound(String),
 
+    #[error(
+        "settlement amount {attempted} exceeds reservation {reserved} for request_id {request_id}"
+    )]
+    SettlementExceedsReservation {
+        request_id: String,
+        reserved: u128,
+        attempted: u128,
+    },
+
     #[error("insufficient remaining budget: available {available}, requested {requested}")]
     InsufficientBudget { available: u128, requested: u128 },
 }
