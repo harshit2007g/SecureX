@@ -24,7 +24,13 @@ impl BillingCalculator {
             ExecutionStatus::Completed | ExecutionStatus::Partial => {
                 if quantity == 0 {
                     return match execution_status {
-                        ExecutionStatus::Completed => Ok(policy.minimum_charge),
+                        ExecutionStatus::Completed if policy.minimum_charge > 0 => {
+                            Ok(policy.minimum_charge)
+                        }
+                        ExecutionStatus::Completed => Err(ProtocolError::InvalidPricingPolicy(
+                            "completed execution cannot have zero measured units when minimum_charge is 0"
+                                .into(),
+                        )),
                         _ => Ok(0),
                     };
                 }

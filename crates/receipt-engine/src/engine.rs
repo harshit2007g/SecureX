@@ -10,14 +10,22 @@ use vuap_protocol::{
 
 use crate::error::ReceiptError;
 
+#[derive(Debug, Clone)]
+struct StreamState {
+    next_index: u32,
+    finalized: bool,
+    provider_id: String,
+}
+
 /// Per-session state maintained by a `ReceiptEngine` instance to enforce
-/// monotonic sequences, hash chaining, and duplicate/replay rejection.
+/// monotonic sequences, hash chaining, stream chunk continuity, and duplicate/replay rejection.
 #[derive(Debug, Clone)]
 struct SessionChainState {
     next_sequence: u64,
     last_receipt_hash: Digest256,
     seen_sequences: HashSet<u64>,
     seen_requests: HashSet<RequestId>,
+    streams: HashMap<RequestId, StreamState>,
 }
 
 /// Stateful engine for building, signing, accepting, and verifying VUAP receipts.
@@ -38,6 +46,7 @@ impl ReceiptEngine {
             last_receipt_hash: genesis_receipt_hash(&session_id),
             seen_sequences: HashSet::new(),
             seen_requests: HashSet::new(),
+            streams: HashMap::new(),
         });
     }
 
@@ -92,6 +101,46 @@ impl ReceiptEngine {
                 expected: state.last_receipt_hash.to_hex(),
                 actual: receipt.body.previous_receipt_hash.to_hex(),
             });
+        }
+
+        if let Some(chunk) = &receipt.body.stream_chunk {
+            if let Some(stream) = state.streams.get(&chunk.stream_id) {
+                if stream.provider_id != receipt.body.provider_id {
+                    return Err(ReceiptError::StreamProviderMismatch {
+                        stream_id: chunk.stream_id.to_string(),
+                        expected: stream.provider_id.clone(),
+                        actual: receipt.body.provider_id.clone(),
+                    });
+                }
+                if stream.finalized {
+                    return Err(ReceiptError::StreamAlreadyFinalized {
+                        stream_id: chunk.stream_id.to_string(),
+                    });
+                }
+                if chunk.chunk_index != stream.next_index {
+                    return Err(ReceiptError::InvalidStreamChunk {
+                        stream_id: chunk.stream_id.to_string(),
+                        expected: stream.next_index,
+                        actual: chunk.chunk_index,
+                    });
+                }
+            } else if chunk.chunk_index != 0 {
+                return Err(ReceiptError::InvalidStreamChunk {
+                    stream_id: chunk.stream_id.to_string(),
+                    expected: 0,
+                    actual: chunk.chunk_index,
+                });
+            }
+        }
+
+        if let Some(chunk) = &receipt.body.stream_chunk {
+            let entry = state.streams.entry(chunk.stream_id).or_insert_with(|| StreamState {
+                next_index: 0,
+                finalized: false,
+                provider_id: receipt.body.provider_id.clone(),
+            });
+            entry.next_index = entry.next_index.saturating_add(1);
+            entry.finalized = chunk.is_final_chunk;
         }
 
         state.seen_sequences.insert(receipt.body.sequence);
@@ -286,11 +335,6 @@ pub fn validate_receipt_chain_multi(
 
 /// Validates chunk-level continuity for streamed receipts (`stream_chunk: Some(...)`).
 pub fn validate_stream_chunks(receipts: &[UsageReceipt]) -> Result<(), ReceiptError> {
-    struct StreamState {
-        next_index: u32,
-        finalized: bool,
-        provider_id: String,
-    }
     let mut streams: HashMap<RequestId, StreamState> = HashMap::new();
 
     for receipt in receipts {

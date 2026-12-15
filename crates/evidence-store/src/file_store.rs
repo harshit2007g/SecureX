@@ -321,16 +321,30 @@ fn append_jsonl_record<T: Serialize>(path: &Path, record: &T) -> Result<(), Evid
 fn read_jsonl_records<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, EvidenceError> {
     let file = File::open(path).map_err(|e| EvidenceError::Io(e.to_string()))?;
     let reader = BufReader::new(file);
+    let raw_lines: Vec<String> = reader
+        .lines()
+        .collect::<Result<_, _>>()
+        .map_err(|e| EvidenceError::Io(e.to_string()))?;
+
     let mut out = Vec::new();
-    for line in reader.lines() {
-        let line = line.map_err(|e| EvidenceError::Io(e.to_string()))?;
+    let total = raw_lines.len();
+    for (idx, line) in raw_lines.into_iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let rec: T =
-            serde_json::from_str(trimmed).map_err(|e| EvidenceError::Serialization(e.to_string()))?;
-        out.push(rec);
+        match serde_json::from_str::<T>(trimmed) {
+            Ok(rec) => out.push(rec),
+            Err(e) if idx + 1 == total => {
+                // Ignore incomplete trailing record caused by an abrupt crash mid-write
+                eprintln!(
+                    "WARN: ignoring truncated trailing JSONL record in {}: {}",
+                    path.display(),
+                    e
+                );
+            }
+            Err(e) => return Err(EvidenceError::Serialization(e.to_string())),
+        }
     }
     Ok(out)
 }

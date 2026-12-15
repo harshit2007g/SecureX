@@ -22,6 +22,12 @@ pub enum Discrepancy {
         metered_cost: u128,
         claimed_cost: u128,
     },
+    ProviderUnderClaim {
+        sequence: u64,
+        request_id: RequestId,
+        metered_cost: u128,
+        claimed_cost: u128,
+    },
     InvalidProviderClaimSignature {
         sequence: u64,
         request_id: RequestId,
@@ -174,6 +180,16 @@ impl IndependentVerifier {
             );
         }
 
+        // Merge explicit provider public keys with those committed in ProviderPolicy
+        let mut effective_provider_pubkeys = provider_pubkeys.clone();
+        if let Some(pp) = &agent.provider_policy {
+            for allowance in &pp.providers {
+                effective_provider_pubkeys
+                    .entry(allowance.provider_id.clone())
+                    .or_insert(allowance.provider_pubkey);
+            }
+        }
+
         if let Some(gw) = gateway {
             if gw.session_id != params.session_id {
                 return Err(VerifierError::SessionMismatch);
@@ -233,7 +249,6 @@ impl IndependentVerifier {
                                 store: "agent_vs_provider".to_string(),
                                 sequence: *seq,
                             });
-                            // Prefer the receipt with a valid meter signature
                             if existing.verify_meter_signature().is_err()
                                 && a_receipt.verify_meter_signature().is_ok()
                             {
@@ -259,12 +274,10 @@ impl IndependentVerifier {
                     }
                 }
             } else if gateway.is_some() {
-                // Gateway is online/available but omitted a sequence held by Agent or Provider
                 discrepancies.push(Discrepancy::GatewayOmission { sequence: *seq });
             }
 
             if let Some(mut receipt) = chosen {
-                // Attach agent acknowledgement from Agent store if present there
                 if receipt.agent_acknowledgement.is_none() {
                     if let Some(a_rec) = agent_by_seq.get(seq) {
                         if let Some(ack) = &a_rec.acknowledgement {
@@ -282,13 +295,13 @@ impl IndependentVerifier {
 
         let ordered_receipts: Vec<UsageReceipt> = all_sequences.into_values().collect();
 
-        // Validate hash-chain continuity, meter signatures, session binding, and pricing policies
+        // Validate hash-chain continuity, meter/provider/gateway/agent signatures, session binding, and pricing policies
         let chain_status = match validate_receipt_chain_multi(
             params,
             agent.provider_policy.as_ref(),
             &policy_map,
             &ordered_receipts,
-            provider_pubkeys,
+            &effective_provider_pubkeys,
         ) {
             Ok(()) => ChainVerificationStatus::Verified {
                 total_receipts: ordered_receipts.len(),
@@ -332,24 +345,25 @@ impl IndependentVerifier {
             let policy = policy_map.get(provider_id).ok_or_else(|| {
                 ProtocolError::UnauthorizedProvider(provider_id.clone())
             })?;
-            let provider_pk = agent
-                .provider_policy
-                .as_ref()
-                .and_then(|pp| pp.get(provider_id).map(|a| a.provider_pubkey))
-                .or_else(|| provider_pubkeys.get(provider_id).copied());
+            let provider_pk = effective_provider_pubkeys.get(provider_id).copied();
             let metered_cost = receipt.body.usage.total_cost;
+            let mut effective_cost = metered_cost;
 
             // Check provider billing claim against TEE Meter receipt
             if let Some(p_rec) = provider_by_seq.get(&seq) {
                 let claim = &p_rec.billing_claim;
-                if let Some(pk) = &provider_pk {
-                    if claim.verify_signature(pk).is_err() {
-                        discrepancies.push(Discrepancy::InvalidProviderClaimSignature {
-                            sequence: seq,
-                            request_id: receipt.body.request_id,
-                        });
-                    }
+                let claim_sig_valid = provider_pk
+                    .as_ref()
+                    .map(|pk| claim.verify_signature(pk).is_ok())
+                    .unwrap_or(true);
+
+                if !claim_sig_valid {
+                    discrepancies.push(Discrepancy::InvalidProviderClaimSignature {
+                        sequence: seq,
+                        request_id: receipt.body.request_id,
+                    });
                 }
+
                 total_claimed_usage = total_claimed_usage
                     .checked_add(claim.claimed_total_cost)
                     .ok_or(ProtocolError::ArithmeticOverflow)?;
@@ -361,6 +375,15 @@ impl IndependentVerifier {
                         .ok_or(ProtocolError::ArithmeticOverflow)?;
                     inflated_claim_count += 1;
                     discrepancies.push(Discrepancy::ProviderInflation {
+                        sequence: seq,
+                        request_id: receipt.body.request_id,
+                        metered_cost,
+                        claimed_cost: claim.claimed_total_cost,
+                    });
+                } else if claim.claimed_total_cost < metered_cost && claim_sig_valid {
+                    // Validly signed provider discount/under-claim caps the agent's payable amount
+                    effective_cost = claim.claimed_total_cost;
+                    discrepancies.push(Discrepancy::ProviderUnderClaim {
                         sequence: seq,
                         request_id: receipt.body.request_id,
                         metered_cost,
@@ -381,12 +404,13 @@ impl IndependentVerifier {
                         .is_ok()
                     {
                         acknowledged_count += 1;
-                        let billable = BillingCalculator::calculate_billable_cost(
+                        let policy_billable = BillingCalculator::calculate_billable_cost(
                             policy,
                             receipt.body.usage.quantity,
                             receipt.body.execution_status,
                             DeliveryStatus::Acknowledged,
                         )?;
+                        let billable = policy_billable.min(effective_cost);
                         verified_billable_usage = verified_billable_usage
                             .checked_add(billable)
                             .ok_or(ProtocolError::ArithmeticOverflow)?;
@@ -397,11 +421,11 @@ impl IndependentVerifier {
                     } else {
                         unacknowledged_count += 1;
                         disputed_usage = disputed_usage
-                            .checked_add(metered_cost)
+                            .checked_add(effective_cost)
                             .ok_or(ProtocolError::ArithmeticOverflow)?;
                         let p_entry = per_provider_locked.entry(provider_id.clone()).or_insert(0);
                         *p_entry = p_entry
-                            .checked_add(metered_cost)
+                            .checked_add(effective_cost)
                             .ok_or(ProtocolError::ArithmeticOverflow)?;
                         discrepancies.push(Discrepancy::InvalidAgentAcknowledgement {
                             sequence: seq,
@@ -410,19 +434,20 @@ impl IndependentVerifier {
                     }
                 }
                 None => {
-                    // Failed executions with $0 metered cost require no delivery ack and incur no dispute
-                    if receipt.body.execution_status == ExecutionStatus::Failed && metered_cost == 0
+                    if receipt.body.execution_status == ExecutionStatus::Failed
+                        && effective_cost == 0
                     {
                         continue;
                     }
                     unacknowledged_count += 1;
                     if policy.bill_undelivered {
-                        let billable = BillingCalculator::calculate_billable_cost(
+                        let policy_billable = BillingCalculator::calculate_billable_cost(
                             policy,
                             receipt.body.usage.quantity,
                             receipt.body.execution_status,
                             DeliveryStatus::Undelivered,
                         )?;
+                        let billable = policy_billable.min(effective_cost);
                         verified_billable_usage = verified_billable_usage
                             .checked_add(billable)
                             .ok_or(ProtocolError::ArithmeticOverflow)?;
@@ -430,19 +455,18 @@ impl IndependentVerifier {
                         *p_entry = p_entry
                             .checked_add(billable)
                             .ok_or(ProtocolError::ArithmeticOverflow)?;
-                    } else if metered_cost > 0 {
-                        // Metered execution without delivery acknowledgement: hold in disputed/frozen balance
+                    } else if effective_cost > 0 {
                         disputed_usage = disputed_usage
-                            .checked_add(metered_cost)
+                            .checked_add(effective_cost)
                             .ok_or(ProtocolError::ArithmeticOverflow)?;
                         let p_entry = per_provider_locked.entry(provider_id.clone()).or_insert(0);
                         *p_entry = p_entry
-                            .checked_add(metered_cost)
+                            .checked_add(effective_cost)
                             .ok_or(ProtocolError::ArithmeticOverflow)?;
                         discrepancies.push(Discrepancy::MissingAgentAcknowledgement {
                             sequence: seq,
                             request_id: receipt.body.request_id,
-                            metered_cost,
+                            metered_cost: effective_cost,
                         });
                     }
                 }
