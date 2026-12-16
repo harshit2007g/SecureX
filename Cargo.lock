@@ -980,6 +980,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vuap-tee-meter"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "rand 0.8.8",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror",
+ "vuap-protocol",
+ "vuap-receipt-engine",
+]
+
+[[package]]
 name = "vuap-verifier"
 version = "0.1.0"
 dependencies = [
