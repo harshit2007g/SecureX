@@ -1,20 +1,48 @@
-# VUAP Architecture (Phase 1.1 Implementation)
+# VUAP Architecture Overview
 
-## Overview
+## 1. System Components
 
-VUAP (Verifiable Usage Accounting Protocol) decouples request routing, hardware-backed metering, payment authorization, independent evidence maintenance, and dispute/settlement verification so no single off-chain party holds unilateral billing authority.
+VUAP (Verifiable Usage Accounting Protocol) separates session authorization, hardware-backed usage metering, off-chain evidence persistence, and dispute reconciliation across independent trust boundaries:
 
-## Implemented Workspace Crates (Phase 1 / 1.1)
+1. **`vuap-protocol` (`crates/protocol`)**
+   - Defines canonical deterministic binary encoding (`CanonicalEncode`), SHA-256 digests (`Digest256`), domain-separated Ed25519 signatures, integer-only `BillingCalculator`, `SessionAuthorization`, `ProviderPolicy`, and `UsageReceipt`.
+2. **`vuap-tee-meter` (`crates/tee-meter`)**
+   - Hardware-agnostic TEE metering runtime (`TeeMeter<B: TeePlatformBackend>`).
+   - Generates ephemeral session-bound Ed25519 signing keypairs strictly inside the enclave boundary (`EnclaveSessionState`), sealing private key material away from host memory.
+   - Supports Intel TDX hardware quote generation (`IntelTdxQuoteBackend`) alongside an explicitly isolated `DevelopmentMockTeeBackend` for local testing.
+   - Enforces session expiry and explicit session revocation prior to signing hash-chained usage receipts.
+3. **`vuap-attestation-verifier` (`crates/attestation-verifier`)**
+   - Validates remote attestation quotes (`RemoteAttestationQuote`) against a `MeasurementRegistry` (approved `MRTD` allowlist, `RTMR` allowlist, revoked measurement list, and trusted platform signer keys).
+   - Enforces `AttestationPolicy::production`, which unconditionally rejects `TeePlatform::DevelopmentMock` quotes.
+4. **`vuap-session-manager` (`crates/session-manager`)**
+   - Manages session creation, replay-protected nonces, lifecycle state transitions, atomic per-request budget reservations, and attestation-bound activation (`activate_session_with_attestation`).
+5. **`vuap-receipt-engine` (`crates/receipt-engine`)**
+   - Validates monotonic receipt sequences (`1..=N`), hash-chain continuity anchored to `genesis_receipt_hash(session_id)`, streaming chunk continuity, multi-party signatures, and pricing policy conformance.
+6. **`vuap-evidence-store` (`crates/evidence-store`)**
+   - Independent evidence stores for Agent, Gateway, and Provider (in-memory, crash-tolerant append-only JSONL file stores, and PostgreSQL schema/SQL builders).
+7. **`vuap-verifier` (`crates/verifier`)**
+   - Reconciles surviving evidence across Agent, Gateway, and Provider snapshots without trusting any single off-chain party, isolating disputed/unacknowledged usage and rejecting inflated provider billing claims.
 
-- `vuap-protocol` (`crates/protocol`): Deterministic canonical binary encoding, Ed25519 + SHA-256 primitives, `SessionParameters`, `ProviderPolicy`, `PricingPolicy` / `PricingPolicySet`, `ReceiptBody`, `UsageReceipt`, `StreamChunkMetadata`, and integer-only `BillingCalculator`.
-- `vuap-session-manager` (`crates/session-manager`): Session lifecycle state machine (`Created -> Active -> Settling -> Closing -> Disputed -> Closed`), nonce replay protection, and atomic global + per-provider budget reservation/release (`ConcurrentSessionManager`).
-- `vuap-receipt-engine` (`crates/receipt-engine`): Receipt construction, multi-party domain-separated signing, hash-chain and sequence continuity enforcement, duplicate/replay rejection, and streaming chunk continuity validation.
-- `vuap-evidence-store` (`crates/evidence-store`): Three physically separate evidence stores (`AgentEvidenceStore`, `GatewayEvidenceStore`, `ProviderEvidenceStore`), durable file-backed persistence (`FileBackedAgentStore`, `FileBackedGatewayStore`, `FileBackedProviderStore`), and parameterized PostgreSQL SQL generation (`sql.rs` + `PostgresRepository`) aligned with `migrations/001_initial_schema.sql`.
-- `vuap-verifier` (`crates/verifier`): `IndependentVerifier` for cross-store chain reconstruction, inflation/omission/unacknowledged-delivery detection, and single-/multi-provider settlement reconciliation.
-- `vuap-simulator` (`crates/simulator`): Local end-to-end simulation binary featuring `DevelopmentMockTeeMeter` (non-hardware simulator for Phase 1/1.1 only).
+## 2. Phase 2 TEE Trust Boundary
 
-## Trust Boundaries & Current Limitations
-
-- **Development Mock TEE**: `DevelopmentMockTeeMeter` runs in standard host memory and does not provide Intel TDX hardware isolation or remote attestation quote verification (deferred to Phase 2).
-- **Merkle Checkpoints & On-Chain Settlement**: Merkle checkpoint trees, bonded disputes (Phase 3), Ethereum contracts (Phase 4), and x402 gateway integration (Phase 5) are not yet implemented.
-- **Database Persistence**: Deterministic SQL generation and `PostgresRepository` are implemented and schema-tested; live PostgreSQL execution tests require `DATABASE_URL`.
+```text
++-------------------------------------------------------------------+
+| Host Environment (Untrusted Provider / Gateway Infrastructure)    |
+|                                                                   |
+|  +-------------------------------------------------------------+  |
+|  | Intel TDX Confidential VM / Enclave (TeeMeter)              |  |
+|  |                                                             |  |
+|  |  - Ephemeral Ed25519 SigningKey (non-exportable, per-sess)  |  |
+|  |  - Sealed PricingPolicy, SessionId, Expiry, Revocation flag |  |
+|  |  - Monotonic Sequence Counter & Last Receipt Hash           |  |
+|  |  - TDREPORT -> QuoteReportData(session_id, pubkey, nonce)   |  |
+|  +-------------------------------------------------------------+  |
+|          | RemoteAttestationQuote             | UsageReceipt      |
++----------|------------------------------------|-------------------+
+           v                                    v
++-----------------------+            +------------------------------+
+| AttestationVerifier   |            | ReceiptEngine & Verifier     |
+| - Platform Sig Check  |            | - Chain & Policy Validation  |
+| - MRTD/RTMR Allowlist |            | - 3-Store Reconciliation     |
+| - Revocation Registry |            +------------------------------+
++-----------------------+

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use vuap_attestation_verifier::{AttestationError, VerifiedAttestation};
 use vuap_protocol::{
     verify_session_authorization, PricingPolicy, PricingPolicySet, ProtocolError, ProviderPolicy,
     PublicKeyBytes, RequestId, SessionAuthorization, SessionId, SessionStatus,
@@ -22,6 +23,7 @@ pub struct SessionRecord {
     pub pricing_policy: PricingPolicy,
     pub pricing_policies: HashMap<String, PricingPolicy>,
     pub provider_policy: Option<ProviderPolicy>,
+    pub verified_attestation: Option<VerifiedAttestation>,
     pub status: SessionStatus,
     pub reserved_amount: u128,
     pub settled_amount: u128,
@@ -138,6 +140,7 @@ impl SessionManager {
                 pricing_policy,
                 pricing_policies,
                 provider_policy: None,
+                verified_attestation: None,
                 status: SessionStatus::Created,
                 reserved_amount: 0,
                 settled_amount: 0,
@@ -191,7 +194,6 @@ impl SessionManager {
             .into());
         }
 
-        // Verify each authorized provider has a matching pricing policy commitment
         for allowance in &provider_policy.providers {
             let p_policy = policy_set.get(&allowance.provider_id).ok_or_else(|| {
                 ProtocolError::UnauthorizedProvider(allowance.provider_id.clone())
@@ -233,6 +235,7 @@ impl SessionManager {
                 pricing_policy: default_policy,
                 pricing_policies,
                 provider_policy: Some(provider_policy),
+                verified_attestation: None,
                 status: SessionStatus::Created,
                 reserved_amount: 0,
                 settled_amount: 0,
@@ -262,6 +265,54 @@ impl SessionManager {
             });
         }
         validate_transition(session.status, SessionStatus::Active)?;
+        session.status = SessionStatus::Active;
+        Ok(())
+    }
+
+    /// Activates a session only after verifying that `attestation` cryptographically binds
+    /// to the session's `session_id`, `meter_public_key`, and `meter_measurement` (`P2-T01` – `P2-T06`).
+    pub fn activate_session_with_attestation(
+        &mut self,
+        session_id: &SessionId,
+        attestation: VerifiedAttestation,
+        now: u64,
+    ) -> Result<(), SessionError> {
+        let session = self
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
+
+        if session.authorization.parameters.expiry <= now {
+            return Err(SessionError::SessionExpired {
+                expiry: session.authorization.parameters.expiry,
+                now,
+            });
+        }
+        validate_transition(session.status, SessionStatus::Active)?;
+
+        let params = &session.authorization.parameters;
+        if attestation.session_id != params.session_id {
+            return Err(AttestationError::SessionIdMismatch {
+                expected: params.session_id.to_string(),
+                actual: attestation.session_id.to_string(),
+            }
+            .into());
+        }
+        if attestation.meter_public_key != params.meter_public_key {
+            return Err(AttestationError::MeterPublicKeyMismatch {
+                expected: params.meter_public_key.to_hex(),
+                actual: attestation.meter_public_key.to_hex(),
+            }
+            .into());
+        }
+        if attestation.measurement != params.meter_measurement {
+            return Err(AttestationError::UnapprovedMeasurement(
+                attestation.measurement.to_hex(),
+            )
+            .into());
+        }
+
+        session.verified_attestation = Some(attestation);
         session.status = SessionStatus::Active;
         Ok(())
     }
@@ -536,11 +587,13 @@ fn validate_transition(from: SessionStatus, to: SessionStatus) -> Result<(), Ses
 #[cfg(test)]
 mod tests {
     use super::{ActiveReservation, SessionError, SessionManager};
+    use vuap_attestation_verifier::{AttestationError, VerifiedAttestation};
     use vuap_protocol::{
         Digest256, KeyPair, PricingPolicy, PricingPolicySet, ProtocolError, ProviderAllowance,
-        ProviderPolicy, RequestId, RoundingMode, SessionId, SessionParameters,
+        ProviderPolicy, RequestId, RoundingMode, SessionId, SessionParameters, SessionStatus,
         MICRO_UNITS_PER_UNIT,
     };
+    use vuap_tee_meter::TeePlatform;
 
     fn setup_multi_provider_session() -> (SessionManager, SessionId) {
         let agent = KeyPair::from_seed([21u8; 32]);
@@ -591,6 +644,88 @@ mod tests {
             .unwrap();
         mgr.activate_session(&session_id, 1_000).unwrap();
         (mgr, session_id)
+    }
+
+    #[test]
+    fn activate_session_with_attestation_binds_key_measurement_and_session() {
+        let agent = KeyPair::from_seed([31u8; 32]);
+        let gateway = KeyPair::from_seed([32u8; 32]);
+        let meter_pub = KeyPair::from_seed([33u8; 32]).public_key();
+        let wrong_meter_pub = KeyPair::from_seed([34u8; 32]).public_key();
+        let measurement = Digest256::sha256_tagged(b"M", b"tdx-prod");
+
+        let policy = PricingPolicy {
+            provider_id: "provider-a".into(),
+            unit_name: "tokens".into(),
+            currency_code: "USD".into(),
+            currency_decimals: 6,
+            unit_price: 1_000,
+            unit_scale: 1,
+            minimum_charge: 0,
+            error_charge: 0,
+            bill_partial_execution: true,
+            bill_undelivered: false,
+            rounding_mode: RoundingMode::Floor,
+        };
+
+        let session_id = SessionId::derive(&agent.public_key(), &gateway.public_key(), 31, 5_000);
+        let auth = agent.authorize_session(SessionParameters {
+            session_id,
+            agent: agent.public_key(),
+            gateway: gateway.public_key(),
+            provider_policy_hash: Digest256::sha256_tagged(b"PP", b"default"),
+            max_budget: 5 * MICRO_UNITS_PER_UNIT,
+            expiry: 5_000,
+            pricing_policy_hash: policy.commitment_hash(),
+            meter_measurement: measurement,
+            meter_public_key: meter_pub,
+            settlement_interval: 60,
+            dispute_window: 300,
+            nonce: 31,
+        });
+
+        let mut mgr = SessionManager::new();
+        mgr.create_session(auth, policy, 1_000).unwrap();
+
+        let bad_attestation = VerifiedAttestation {
+            platform: TeePlatform::IntelTdx,
+            session_id,
+            measurement,
+            runtime_measurement: Digest256([0xBB; 32]),
+            meter_public_key: wrong_meter_pub,
+            session_challenge: Digest256([0xCC; 32]),
+            quote_digest: Digest256([0xDD; 32]),
+            verified_at: 1_000,
+        };
+
+        let err = mgr
+            .activate_session_with_attestation(&session_id, bad_attestation, 1_000)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SessionError::Attestation(AttestationError::MeterPublicKeyMismatch { .. })
+        ));
+        assert_eq!(
+            mgr.get_session(&session_id).unwrap().status,
+            SessionStatus::Created
+        );
+
+        let good_attestation = VerifiedAttestation {
+            platform: TeePlatform::IntelTdx,
+            session_id,
+            measurement,
+            runtime_measurement: Digest256([0xBB; 32]),
+            meter_public_key: meter_pub,
+            session_challenge: Digest256([0xCC; 32]),
+            quote_digest: Digest256([0xDD; 32]),
+            verified_at: 1_000,
+        };
+
+        mgr.activate_session_with_attestation(&session_id, good_attestation, 1_000)
+            .unwrap();
+        let record = mgr.get_session(&session_id).unwrap();
+        assert_eq!(record.status, SessionStatus::Active);
+        assert!(record.verified_attestation.is_some());
     }
 
     #[test]

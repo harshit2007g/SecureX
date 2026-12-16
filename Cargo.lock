@@ -928,6 +928,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vuap-attestation-verifier"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+ "vuap-evidence-store",
+ "vuap-protocol",
+ "vuap-receipt-engine",
+ "vuap-session-manager",
+ "vuap-tee-meter",
+ "vuap-verifier",
+]
+
+[[package]]
 name = "vuap-evidence-store"
 version = "0.1.0"
 dependencies = [
@@ -964,7 +978,9 @@ name = "vuap-session-manager"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "vuap-attestation-verifier",
  "vuap-protocol",
+ "vuap-tee-meter",
 ]
 
 [[package]]
@@ -977,6 +993,20 @@ dependencies = [
  "vuap-receipt-engine",
  "vuap-session-manager",
  "vuap-verifier",
+]
+
+[[package]]
+name = "vuap-tee-meter"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "rand 0.8.8",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror",
+ "vuap-protocol",
+ "vuap-receipt-engine",
 ]
 
 [[package]]

@@ -1,35 +1,35 @@
-# VUAP Cryptographic Design (Phase 1.1)
+# VUAP Cryptographic Design
 
-## Primitives
+## 1. Domain-Separated Signatures & Digests
 
-- **Signatures**: Ed25519 (`ed25519-dalek` v2) for all off-chain participant authorizations, metering receipts, billing claims, and delivery acknowledgements.
-- **Hashing**: SHA-256 (`sha2` v0.10) with explicit length-prefixed domain separation tags (`Digest256::sha256_tagged`).
+All hashes use SHA-256 (`Digest256`) with explicit ASCII domain tags to eliminate cross-protocol or cross-role signature confusion:
 
-## Canonical Encoding (`CanonicalEncode`)
+| Purpose | Domain Tag |
+| :--- | :--- |
+| Session Genesis Hash | `VUAP:GENESIS:v1` |
+| Session Authorization | `VUAP:SESSION_AUTH:v1` |
+| TEE Meter Receipt Signature | `VUAP:METER_RECEIPT:v1` |
+| Provider Receipt Signature | `VUAP:PROVIDER_RECEIPT:v1` |
+| Gateway Receipt Signature | `VUAP:GATEWAY_RECEIPT:v1` |
+| Agent Delivery Acknowledgement | `VUAP:AGENT_ACK:v1` |
+| Provider Billing Claim | `VUAP:PROVIDER_CLAIM:v1` |
+| TDX `REPORTDATA` Commitment | `VUAP:TDX:REPORT_DATA:v1` |
+| TDX Platform Quote Signature | `VUAP:TDX:QUOTE_SIG:v1` |
+| Development Mock Quote Signature | `VUAP:DEV_MOCK:QUOTE_SIG:DO_NOT_TRUST_IN_PROD` |
+| Attestation Quote Digest | `VUAP:ATTESTATION_QUOTE:v1` |
 
-Signed and hashed payloads are never serialized as uncanonical JSON. `CanonicalEncode` produces deterministic byte streams:
-- `u8`, `bool` (`0x00` / `0x01`): 1 byte
-- `u32`, `u64`, `u128`: big-endian fixed width
-- `[u8]`, `String`: `u32` big-endian length prefix followed by raw bytes
-- `Digest256`, `PublicKeyBytes`: fixed 32 bytes; `SignatureBytes`: fixed 64 bytes
-- `Option<T>`: `0x00` for `None`, `0x01 || encode(T)` for `Some(T)`
+## 2. Ephemeral Key Isolation & Attestation Binding
 
-## Domain Separation Tags
+1. **Per-Session Ephemeral Keys:** When `TeeMeter::initialize_session` runs, a fresh 32-byte Ed25519 keypair is generated from OS CSPRNG inside `EnclaveSessionState`. The private key exposes no getter, serialization, or clone implementation.
+2. **Cryptographic Quote Binding:** `QuoteReportData` commits canonically to:
+   - `session_id`
+   - `meter_public_key` (the enclave-generated ephemeral public key)
+   - `session_challenge` (verifier freshness nonce)
+   - `runtime_config_hash`
+3. **Activation Enforcement:** `SessionManager::activate_session_with_attestation` verifies that `VerifiedAttestation` matches the session's `session_id`, `meter_public_key`, and `meter_measurement` before transitioning the session from `Created` to `Active`.
+4. **Production vs. Development Isolation:** `AttestationPolicy::production` hard-rejects any quote with `TeePlatform::DevelopmentMock` (`AttestationError::MockAttestationNotAllowed`), even if its measurement and signer were added to a registry.
 
-Every hash and signature includes a length-prefixed domain tag to prevent cross-protocol and cross-role replay attacks:
+## 3. Deterministic Integer Financial Arithmetic
 
-| Purpose | Tag |
-|---|---|
-| Chain genesis link | `VUAP:CHAIN_GENESIS:v1` |
-| Receipt body digest | `VUAP:RECEIPT_BODY:v1` |
-| Session ID derivation | `VUAP:SESSION_ID:v1` |
-| Request ID derivation | `VUAP:REQUEST_ID:v1` |
-| Pricing policy commitment | `VUAP:PRICING_POLICY:v1` |
-| Pricing policy set commitment | `VUAP:PRICING_POLICY_SET:v1` |
-| Provider policy commitment | `VUAP:PROVIDER_POLICY:v1` |
-| Agent session authorization | `VUAP:SIG:SESSION_AUTH:v1` |
-| TEE Meter receipt signature | `VUAP:SIG:METER_RECEIPT:v1` |
-| Provider receipt attestation | `VUAP:SIG:PROVIDER_RECEIPT:v1` |
-| Provider billing claim | `VUAP:SIG:PROVIDER_CLAIM:v1` |
-| Gateway routing/delivery record | `VUAP:SIG:GATEWAY_RECEIPT:v1` |
-| Agent delivery acknowledgement | `VUAP:SIG:AGENT_ACK:v1` |
+- All monetary quantities and unit prices are represented in integer micro-units (`u128` / `u64`), with zero floating-point operations.
+- Checked arithmetic (`checked_add`, `checked_mul`, `checked_sub`) prevents overflow across budget reservations, settlements, and multi-provider caps.

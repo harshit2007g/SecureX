@@ -6,8 +6,11 @@ members = [
     "crates/receipt-engine",
     "crates/evidence-store",
     "crates/verifier",
+    "crates/tee-meter",
+    "crates/attestation-verifier",
     "crates/simulator",
 ]
+
 
 [workspace.package]
 version = "0.1.0"

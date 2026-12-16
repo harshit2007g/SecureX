@@ -1,4 +1,5 @@
 use thiserror::Error;
+use vuap_attestation_verifier::AttestationError;
 use vuap_protocol::ProtocolError;
 
 /// Errors returned by session lifecycle and budget reservation operations.
@@ -9,6 +10,9 @@ pub enum SessionError {
 
     #[error("session already exists: {0}")]
     DuplicateSession(String),
+
+    #[error(transparent)]
+    Attestation(#[from] AttestationError),
 
     #[error("replayed session nonce {nonce} for agent {agent}")]
     ReplayedNonce { agent: String, nonce: u64 },

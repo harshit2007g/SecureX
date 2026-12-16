@@ -1,0 +1,18 @@
+[package]
+name = "vuap-tee-meter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+vuap-protocol = { path = "../protocol" }
+vuap-receipt-engine = { path = "../receipt-engine" }
