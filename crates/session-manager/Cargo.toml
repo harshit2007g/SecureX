@@ -9,4 +9,8 @@ workspace = true
 
 [dependencies]
 thiserror.workspace = true
+vuap-attestation-verifier = { path = "../attestation-verifier" }
 vuap-protocol = { path = "../protocol" }
+
+[dev-dependencies]
+vuap-tee-meter = { path = "../tee-meter" }

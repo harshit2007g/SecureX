@@ -974,7 +974,9 @@ name = "vuap-session-manager"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "vuap-attestation-verifier",
  "vuap-protocol",
+ "vuap-tee-meter",
 ]
 
 [[package]]
