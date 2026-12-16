@@ -10,5 +10,11 @@ thiserror.workspace = true
 vuap-protocol = { path = "../protocol" }
 vuap-tee-meter = { path = "../tee-meter" }
 
+[dev-dependencies]
+vuap-evidence-store = { path = "../evidence-store" }
+vuap-receipt-engine = { path = "../receipt-engine" }
+vuap-session-manager = { path = "../session-manager" }
+vuap-verifier = { path = "../verifier" }
+
 [lints]
 workspace = true

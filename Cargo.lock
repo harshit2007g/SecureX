@@ -933,8 +933,12 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror",
+ "vuap-evidence-store",
  "vuap-protocol",
+ "vuap-receipt-engine",
+ "vuap-session-manager",
  "vuap-tee-meter",
+ "vuap-verifier",
 ]
 
 [[package]]
