@@ -1,0 +1,14 @@
+[package]
+name = "vuap-attestation-verifier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+vuap-protocol = { path = "../protocol" }
+vuap-tee-meter = { path = "../tee-meter" }
+
+[lints]
+workspace = true
