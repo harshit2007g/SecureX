@@ -1,0 +1,23 @@
+[package]
+name = "vuap-settlement-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hex.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+vuap-protocol = { path = "../protocol" }
+
+[dev-dependencies]
+vuap-attestation-verifier = { path = "../attestation-verifier" }
+vuap-evidence-store = { path = "../evidence-store" }
+vuap-receipt-engine = { path = "../receipt-engine" }
+vuap-session-manager = { path = "../session-manager" }
+vuap-tee-meter = { path = "../tee-meter" }
+vuap-verifier = { path = "../verifier" }
+
+[lints]
+workspace = true
