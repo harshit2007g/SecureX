@@ -984,6 +984,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vuap-settlement-client"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror",
+ "vuap-protocol",
+]
+
+[[package]]
 name = "vuap-simulator"
 version = "0.1.0"
 dependencies = [

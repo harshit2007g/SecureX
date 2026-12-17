@@ -1,0 +1,15 @@
+[package]
+name = "vuap-settlement-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hex.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+vuap-protocol = { path = "../protocol" }
+
+[lints]
+workspace = true

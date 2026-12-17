@@ -8,6 +8,7 @@ members = [
     "crates/verifier",
     "crates/tee-meter",
     "crates/attestation-verifier",
+    "crates/settlement-client",
     "crates/simulator",
 ]
 
