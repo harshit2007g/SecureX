@@ -10,6 +10,14 @@ interface IVuapSettlement {
         Closed
     }
 
+    enum DisputeReason {
+        None,
+        HigherSequenceReceipt,
+        BrokenHashChain,
+        InvalidAcknowledgement,
+        InflatedClaim
+    }
+
     struct SessionConfig {
         bytes32 sessionId;
         address agent;
@@ -49,6 +57,16 @@ interface IVuapSettlement {
         bool finalized;
     }
 
+    struct DisputeRecord {
+        address challenger;
+        uint256 bond;
+        DisputeReason reason;
+        bytes32 evidenceHash;
+        uint64 challengedAt;
+        bool resolved;
+        bool upheld;
+    }
+
     event SessionOpened(
         bytes32 indexed sessionId,
         address indexed agent,
@@ -77,6 +95,23 @@ interface IVuapSettlement {
         uint64 challengeDeadline
     );
 
+    event SettlementChallenged(
+        bytes32 indexed sessionId,
+        address indexed challenger,
+        DisputeReason reason,
+        bytes32 evidenceHash,
+        uint256 bond
+    );
+
+    event DisputeResolved(
+        bytes32 indexed sessionId,
+        bool upheld,
+        uint256 providerPayout,
+        uint256 agentRefund,
+        address bondRecipient,
+        uint256 bondAmount
+    );
+
     event SettlementFinalized(
         bytes32 indexed sessionId,
         address indexed provider,
@@ -94,8 +129,19 @@ interface IVuapSettlement {
         bytes32 merkleRoot,
         bytes32 finalReceiptHash
     ) external;
+    function challengeSettlement(
+        bytes32 sessionId,
+        DisputeReason reason,
+        bytes32 evidenceHash
+    ) external payable;
+    function resolveDispute(
+        bytes32 sessionId,
+        bool upholdChallenge,
+        uint256 finalBillable
+    ) external;
     function finalizeSettlement(bytes32 sessionId) external;
     function getSession(bytes32 sessionId) external view returns (SessionState memory);
     function getCheckpoint(bytes32 sessionId) external view returns (SettlementCheckpoint memory);
+    function getDispute(bytes32 sessionId) external view returns (DisputeRecord memory);
     function computeSessionCommitment(SessionConfig calldata config) external pure returns (bytes32);
 }

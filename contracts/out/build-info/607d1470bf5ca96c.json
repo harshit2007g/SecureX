@@ -1,1 +1,0 @@
-{"id":"607d1470bf5ca96c","source_id_to_path":{"0":"src/VuapSettlement.sol","1":"src/interfaces/IVuapSettlement.sol","2":"test/VuapSettlement.t.sol"},"language":"Solidity","source_edits":{"2":[{"start":840,"end":860,"len":214},{"start":7488,"end":7488,"len":1001}]}}
