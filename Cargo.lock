@@ -991,7 +991,13 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "thiserror",
+ "vuap-attestation-verifier",
+ "vuap-evidence-store",
  "vuap-protocol",
+ "vuap-receipt-engine",
+ "vuap-session-manager",
+ "vuap-tee-meter",
+ "vuap-verifier",
 ]
 
 [[package]]
