@@ -38,6 +38,17 @@ interface IVuapSettlement {
         SessionStatus status;
     }
 
+    struct SettlementCheckpoint {
+        address submitter;
+        uint256 cumulativeBillable;
+        uint64 finalSequence;
+        bytes32 merkleRoot;
+        bytes32 finalReceiptHash;
+        uint64 submittedAt;
+        uint64 challengeDeadline;
+        bool finalized;
+    }
+
     event SessionOpened(
         bytes32 indexed sessionId,
         address indexed agent,
@@ -56,8 +67,35 @@ interface IVuapSettlement {
         uint256 refundAmount
     );
 
+    event SettlementSubmitted(
+        bytes32 indexed sessionId,
+        address indexed submitter,
+        uint256 cumulativeBillable,
+        uint64 finalSequence,
+        bytes32 merkleRoot,
+        bytes32 finalReceiptHash,
+        uint64 challengeDeadline
+    );
+
+    event SettlementFinalized(
+        bytes32 indexed sessionId,
+        address indexed provider,
+        address indexed agent,
+        uint256 providerPayout,
+        uint256 agentRefund
+    );
+
     function openSession(SessionConfig calldata config) external payable;
     function refundExpiredSession(bytes32 sessionId) external;
+    function submitSettlement(
+        bytes32 sessionId,
+        uint256 cumulativeBillable,
+        uint64 finalSequence,
+        bytes32 merkleRoot,
+        bytes32 finalReceiptHash
+    ) external;
+    function finalizeSettlement(bytes32 sessionId) external;
     function getSession(bytes32 sessionId) external view returns (SessionState memory);
+    function getCheckpoint(bytes32 sessionId) external view returns (SettlementCheckpoint memory);
     function computeSessionCommitment(SessionConfig calldata config) external pure returns (bytes32);
 }
