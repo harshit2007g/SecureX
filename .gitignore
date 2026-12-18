@@ -19,3 +19,8 @@
 .idea/
 .DS_Store
 Thumbs.db
+
+# Foundry build artifacts & local broadcast logs
+contracts/cache/
+contracts/out/
+contracts/broadcast/
