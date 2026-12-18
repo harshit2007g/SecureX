@@ -33,6 +33,9 @@ contract VuapSettlement is IVuapSettlement {
     uint64 public constant MAX_DISPUTE_WINDOW = 30 days;
     uint256 public constant CHALLENGE_BOND = 0.05 ether;
 
+    bytes private constant TAG_MERKLE_LEAF = "VUAP:MERKLE:LEAF:v1";
+    bytes private constant TAG_MERKLE_NODE = "VUAP:MERKLE:NODE:v1";
+
     address public immutable arbiter;
 
     mapping(bytes32 => SessionState) internal _sessions;
@@ -110,9 +113,8 @@ contract VuapSettlement is IVuapSettlement {
         s.deposited = 0;
         s.status = SessionStatus.Closed;
 
-        _safeTransferETH(s.agent, refundAmount);
-
         emit SessionExpiredRefunded(sessionId, s.agent, refundAmount);
+        _safeTransferETH(s.agent, refundAmount);
     }
 
     /// @notice Submits an optimistic settlement checkpoint to start the challenge window.
@@ -247,10 +249,6 @@ contract VuapSettlement is IVuapSettlement {
         s.deposited = 0;
         s.status = SessionStatus.Closed;
 
-        _safeTransferETH(s.provider, finalBillable);
-        _safeTransferETH(s.agent, agentRefund);
-        _safeTransferETH(bondRecipient, bondAmount);
-
         emit DisputeResolved(
             sessionId,
             upholdChallenge,
@@ -259,6 +257,9 @@ contract VuapSettlement is IVuapSettlement {
             bondRecipient,
             bondAmount
         );
+        _safeTransferETH(s.provider, finalBillable);
+        _safeTransferETH(s.agent, agentRefund);
+        _safeTransferETH(bondRecipient, bondAmount);
     }
 
     /// @notice Permissionlessly finalizes an unchallenged settlement after the dispute window elapses.
@@ -287,10 +288,32 @@ contract VuapSettlement is IVuapSettlement {
         s.deposited = 0;
         s.status = SessionStatus.Closed;
 
+        emit SettlementFinalized(sessionId, s.provider, s.agent, providerPayout, agentRefund);
         _safeTransferETH(s.provider, providerPayout);
         _safeTransferETH(s.agent, agentRefund);
+    }
 
-        emit SettlementFinalized(sessionId, s.provider, s.agent, providerPayout, agentRefund);
+    /// @notice Verifies a SHA-256 Merkle inclusion proof against a session's submitted checkpoint root.
+    /// @dev Matches `vuap_settlement_client::merkle::ReceiptMerkleTree`.
+    function verifyReceiptInclusion(
+        bytes32 sessionId,
+        bytes32 receiptHash,
+        bytes32[] calldata siblings,
+        bool[] calldata siblingIsLeft
+    ) external view override returns (bool) {
+        if (siblings.length != siblingIsLeft.length) return false;
+        bytes32 expectedRoot = _checkpoints[sessionId].merkleRoot;
+        if (expectedRoot == bytes32(0)) return false;
+
+        bytes32 computed = sha256(abi.encodePacked(TAG_MERKLE_LEAF, receiptHash));
+        for (uint256 i = 0; i < siblings.length; i++) {
+            if (siblingIsLeft[i]) {
+                computed = sha256(abi.encodePacked(TAG_MERKLE_NODE, siblings[i], computed));
+            } else {
+                computed = sha256(abi.encodePacked(TAG_MERKLE_NODE, computed, siblings[i]));
+            }
+        }
+        return computed == expectedRoot;
     }
 
     function getSession(bytes32 sessionId) external view override returns (SessionState memory) {

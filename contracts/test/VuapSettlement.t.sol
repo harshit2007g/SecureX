@@ -254,4 +254,34 @@ contract VuapSettlementTest {
         require(!settlement.getDispute(sid).upheld, "should not be upheld");
         require(settlement.getDispute(sid).resolved, "should be resolved");
     }
+    function testVerifyReceiptInclusionMatchesRustMerkleTree() public {
+        bytes32 sid = sha256("session-merkle-verify");
+        IVuapSettlement.SessionConfig memory cfg = _sampleConfig(sid);
+        settlement.openSession{value: 1 ether}(cfg);
+
+        bytes32 r0 = sha256("receipt-0");
+        bytes32 r1 = sha256("receipt-1");
+        bytes32 l0 = sha256(abi.encodePacked("VUAP:MERKLE:LEAF:v1", r0));
+        bytes32 l1 = sha256(abi.encodePacked("VUAP:MERKLE:LEAF:v1", r1));
+        bytes32 root = sha256(abi.encodePacked("VUAP:MERKLE:NODE:v1", l0, l1));
+
+        vm.prank(gateway);
+        settlement.submitSettlement(sid, 0.2 ether, 2, root, r1);
+
+        bytes32[] memory siblings = new bytes32[](1);
+        bool[] memory isLeft = new bool[](1);
+
+        // Verify leaf 0 (sibling l1 is on the right)
+        siblings[0] = l1;
+        isLeft[0] = false;
+        require(settlement.verifyReceiptInclusion(sid, r0, siblings, isLeft), "leaf 0 should verify");
+
+        // Verify leaf 1 (sibling l0 is on the left)
+        siblings[0] = l0;
+        isLeft[0] = true;
+        require(settlement.verifyReceiptInclusion(sid, r1, siblings, isLeft), "leaf 1 should verify");
+
+        // Tampered receipt hash fails
+        require(!settlement.verifyReceiptInclusion(sid, sha256("tampered"), siblings, isLeft), "tampered should fail");
+    }
 }
