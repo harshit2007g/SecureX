@@ -14,11 +14,11 @@ pub enum DisputeReason {
 
 /// Precomputed 4-byte Ethereum function selectors for `VuapSettlement`.
 /// Verify against `forge inspect VuapSettlement methodIdentifiers`.
-pub const SEL_OPEN_SESSION: [u8; 4] = [0x9f, 0x0b, 0x8d, 0x2c];
-pub const SEL_SUBMIT_SETTLEMENT: [u8; 4] = [0x51, 0x2e, 0x4b, 0x77];
-pub const SEL_CHALLENGE_SETTLEMENT: [u8; 4] = [0x2a, 0x91, 0x6f, 0x05];
-pub const SEL_FINALIZE_SETTLEMENT: [u8; 4] = [0x4c, 0x13, 0xa8, 0xe1];
-pub const SEL_REFUND_EXPIRED_SESSION: [u8; 4] = [0x7d, 0x3b, 0x09, 0x44];
+pub const SEL_OPEN_SESSION: [u8; 4] = [0x76, 0xc0, 0xf4, 0x1e];
+pub const SEL_SUBMIT_SETTLEMENT: [u8; 4] = [0xc4, 0x1f, 0xfd, 0xb2];
+pub const SEL_CHALLENGE_SETTLEMENT: [u8; 4] = [0x0b, 0x69, 0xfd, 0xc4];
+pub const SEL_FINALIZE_SETTLEMENT: [u8; 4] = [0x19, 0xf3, 0xb0, 0x62];
+pub const SEL_REFUND_EXPIRED_SESSION: [u8; 4] = [0x23, 0xcc, 0xdc, 0xba];
 
 /// Encodes ABI words (32-byte big-endian) for `VuapSettlement` contract calls.
 pub fn encode_open_session_args(cfg: &OnChainSessionConfig) -> Vec<u8> {
