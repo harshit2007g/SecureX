@@ -143,5 +143,11 @@ interface IVuapSettlement {
     function getSession(bytes32 sessionId) external view returns (SessionState memory);
     function getCheckpoint(bytes32 sessionId) external view returns (SettlementCheckpoint memory);
     function getDispute(bytes32 sessionId) external view returns (DisputeRecord memory);
+    function verifyReceiptInclusion(
+        bytes32 sessionId,
+        bytes32 receiptHash,
+        bytes32[] calldata siblings,
+        bool[] calldata siblingIsLeft
+    ) external view returns (bool);
     function computeSessionCommitment(SessionConfig calldata config) external pure returns (bytes32);
 }
