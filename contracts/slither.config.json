@@ -1,0 +1,6 @@
+{
+  "filter_paths": "(test|script|lib|out|cache)",
+  "detectors_to_exclude": "timestamp,solc-version,naming-convention,low-level-calls",
+  "solc_remaps": [],
+  "fail_on": "high"
+}
