@@ -3,6 +3,7 @@ pub mod commitment;
 pub mod error;
 pub mod merkle;
 pub mod rpc;
+pub mod pcs;
 
 pub use calldata::{
     encode_challenge_settlement_args, encode_open_session_args, encode_session_id_call,
@@ -16,3 +17,4 @@ pub use commitment::{
 pub use error::SettlementClientError;
 pub use merkle::{MerkleProof, ReceiptMerkleTree, TAG_MERKLE_LEAF, TAG_MERKLE_NODE};
 pub use rpc::{RpcResponse, SettlementRpcClient, SettlementRpcConfig, TransactionRequest};
+pub use pcs::{PcsCollateralConfig, PcsConfigError, DEFAULT_INTEL_PCS_V4_URL};
